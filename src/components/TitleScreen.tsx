@@ -1,0 +1,374 @@
+import { useState } from 'react';
+import { DIFFICULTY_CONFIG, HERO_IMAGE_PATH, TARGET_MULTIPLIER, formatElapsedPeriod, getLotSize } from '../game/data';
+import { SavedGameSnapshot, formatYen, getTotalAssets } from '../game/engine';
+import { Difficulty, SavedHighScore, StockDefinition } from '../game/types';
+import { SectorEmblem } from './SectorEmblem';
+
+interface TitleScreenProps {
+  difficulty: Difficulty;
+  roster: StockDefinition[];
+  highScore: SavedHighScore | null;
+  savedGame: SavedGameSnapshot | null;
+  onSelectDifficulty: (d: Difficulty) => void;
+  onOpenRoster: () => void;
+  onStartGame: () => void;
+  onResumeGame: () => void;
+  onDiscardSavedGame: () => void;
+}
+
+export function TitleScreen({
+  difficulty,
+  roster,
+  highScore,
+  savedGame,
+  onSelectDifficulty,
+  onOpenRoster,
+  onStartGame,
+  onResumeGame,
+  onDiscardSavedGame,
+}: TitleScreenProps) {
+  const [heroError, setHeroError] = useState(false);
+
+  return (
+    <div className="min-h-screen bg-[#F5F2EB] text-[#1C1F22] flex flex-col">
+      {/* Top Bar Contract: Brand wordmark — 4 concise links — 1 primary action */}
+      <header className="w-full border-b border-[#E2DCD0] bg-[#F5F2EB]/95">
+        <div className="max-w-[1200px] mx-auto px-6 h-16 flex items-center justify-between gap-8">
+          <a
+            href="#top"
+            className="text-lg font-bold tracking-tight text-[#1C1F22] whitespace-nowrap shrink-0"
+            style={{ fontFamily: 'var(--font-display)' }}
+          >
+            カブクエスト
+          </a>
+
+          <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-[#5A6068]">
+            <a href="#pillars" className="hover:text-[#1C1F22] transition-colors whitespace-nowrap shrink-0">
+              ゲーム化の仕組み
+            </a>
+            <a href="#companies" className="hover:text-[#1C1F22] transition-colors whitespace-nowrap shrink-0">
+              投資先一覧
+            </a>
+            <a href="#rules" className="hover:text-[#1C1F22] transition-colors whitespace-nowrap shrink-0">
+              遊び方
+            </a>
+            <a href="#difficulty" className="hover:text-[#1C1F22] transition-colors whitespace-nowrap shrink-0">
+              難易度
+            </a>
+          </nav>
+
+          <button
+            type="button"
+            onClick={onStartGame}
+            className="px-4 py-2 text-sm font-medium text-white bg-[#185B43] hover:bg-[#124835] rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#185B43]"
+          >
+            ゲームを始める
+          </button>
+        </div>
+      </header>
+
+      <main id="top" className="flex-1">
+        {/* Hero Split Section */}
+        <section className="max-w-[1200px] mx-auto px-6 pt-12 pb-14">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">
+            <div className="lg:col-span-5 flex flex-col justify-center">
+              <p className="text-xs font-medium tracking-wide text-[#A47A29] mb-3">
+                10倍化タイムアタック · 現実時間進行
+              </p>
+              <h1 className="text-[clamp(2rem,3.6vw,3.1rem)] font-bold leading-[1.18] tracking-tight text-[#1C1F22] mb-5">
+                初期資金を10倍へ。
+                <br />
+                ニュースを読み、
+                <br />
+                最速で達成する。
+              </h1>
+              <p className="text-[15px] leading-[1.75] text-[#4E545C] max-w-[44ch] mb-6">
+                各銘柄にマッチする最新ニュースを手掛かりに売買を繰り返し、どれだけ短時間で初期軍資金を10倍（テンバガー）にできるかを競うシミュレーションです。追い風を見抜き、逆風で売り、資金を素早く回転させましょう。
+              </p>
+
+              {savedGame && (() => {
+                const st = savedGame.state;
+                const savedTotal = getTotalAssets(st);
+                const savedMultiple = savedTotal / Math.max(1, st.initialCash);
+                const savedDate = new Date(savedGame.savedAt).toLocaleString('ja-JP', {
+                  month: 'numeric',
+                  day: 'numeric',
+                  hour: '2-digit',
+                  minute: '2-digit',
+                });
+                return (
+                  <div className="mb-5 p-4 rounded-xl bg-white border border-[#185B43]/35 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-bold text-[#185B43]">前回の途中経過を保存中</span>
+                      <span className="text-[#5A6068] tabular-nums">{savedDate} 保存</span>
+                    </div>
+                    <p className="text-xs text-[#4E545C] tabular-nums">
+                      {DIFFICULTY_CONFIG[st.difficulty].label} · 経過{' '}
+                      <span className="font-mono font-bold text-[#1C1F22]">
+                        {formatElapsedPeriod(st.tickCount)}
+                      </span>{' '}
+                      · 資産{' '}
+                      <span className="font-mono font-bold text-[#1C1F22]">
+                        {formatYen(savedTotal)}
+                      </span>
+                      （{savedMultiple.toFixed(2)}倍）· 売買 {st.tradeCount}回
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={onResumeGame}
+                        className="px-4 py-2 text-xs font-bold text-white bg-[#185B43] hover:bg-[#124835] rounded-lg transition-colors whitespace-nowrap shrink-0"
+                      >
+                        続きから再開
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onDiscardSavedGame}
+                        className="px-3 py-2 text-xs font-medium text-[#5A6068] hover:text-[#B84432] transition-colors whitespace-nowrap shrink-0"
+                      >
+                        保存データを破棄
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div className="flex flex-wrap items-center gap-3 mb-6">
+                <button
+                  type="button"
+                  onClick={onStartGame}
+                  className={
+                    savedGame
+                      ? 'px-5 py-3 text-sm font-bold text-[#185B43] border border-[#185B43]/50 hover:border-[#185B43] hover:bg-[#185B43]/[0.05] rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#185B43]'
+                      : 'px-6 py-3 text-sm font-bold text-white bg-[#185B43] hover:bg-[#124835] rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#185B43]'
+                  }
+                >
+                  {savedGame
+                    ? `新しく始める（${DIFFICULTY_CONFIG[difficulty].label}）`
+                    : `${DIFFICULTY_CONFIG[difficulty].label}で挑戦開始`}
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenRoster}
+                  className="px-5 py-3 text-sm font-medium text-[#1C1F22] border border-[#D4CEC0] hover:border-[#1C1F22] rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  投資先をカスタマイズ
+                </button>
+              </div>
+
+              {highScore && (
+                <p className="text-xs text-[#5A6068] tabular-nums">
+                  {highScore.bestClearSeconds !== null && highScore.bestClearSeconds !== undefined
+                    ? `10倍最速クリア ${formatElapsedPeriod(highScore.bestClearSeconds)}（達成 ${highScore.tenXClearCount ?? 1}回）`
+                    : `最高到達 ${formatYen(highScore.bestTotalAssets)}`}{' '}
+                  · プレイ {highScore.gamesPlayed}回
+                </p>
+              )}
+            </div>
+
+            <div className="lg:col-span-7 flex">
+              <div className="w-full overflow-hidden rounded-xl border border-[#E2DCD0] bg-[#EAE4D8] min-h-[280px] lg:min-h-[410px]">
+                {!heroError ? (
+                  <img
+                    src={HERO_IMAGE_PATH}
+                    alt="株式投資をテーマにした木製ボードとカード、真鍮コインのテーブルトップゲーム"
+                    referrerPolicy="no-referrer"
+                    onError={() => setHeroError(true)}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <div className="w-full h-full flex flex-col items-center justify-center p-10 text-center bg-[#E8E2D5]">
+                    <p className="text-lg font-bold text-[#1C1F22] mb-2">カブクエスト</p>
+                    <p className="text-sm text-[#5A6068]">現実時間・株式投資シミュレーション</p>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* 4-column summary strip directly below hero */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-6 mt-10 pt-8 border-t border-[#E2DCD0]">
+            <div>
+              <p className="text-xs text-[#5A6068] mb-1">初期軍資金</p>
+              <p className="text-2xl font-bold font-mono tabular-nums text-[#1C1F22]">
+                {formatYen(DIFFICULTY_CONFIG[difficulty].initialCash)}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs text-[#5A6068] mb-1">クリア目標（{TARGET_MULTIPLIER}倍）</p>
+              <p className="text-2xl font-bold font-mono tabular-nums text-[#185B43]">
+                {formatYen(DIFFICULTY_CONFIG[difficulty].initialCash * TARGET_MULTIPLIER)}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs text-[#5A6068] mb-1">最速クリア記録</p>
+              <p className="text-2xl font-bold font-mono tabular-nums text-[#A47A29]">
+                {highScore?.bestClearSeconds !== null && highScore?.bestClearSeconds !== undefined
+                  ? formatElapsedPeriod(highScore.bestClearSeconds)
+                  : '未達成'}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs text-[#5A6068] mb-1">ニュース表示</p>
+              <p className="text-2xl font-bold font-mono tabular-nums text-[#1C1F22]">銘柄別RSS</p>
+            </div>
+          </div>
+        </section>
+
+        {/* How investing turns into a game (3 Pillars) */}
+        <section id="pillars" className="max-w-[1200px] mx-auto px-6 py-14 border-t border-[#E2DCD0]">
+          <div className="max-w-2xl mb-10">
+            <h2 className="text-2xl md:text-3xl font-bold tracking-tight text-[#1C1F22] mb-3">
+              株式投資がゲームに変わる、3つの変換ルール
+            </h2>
+            <p className="text-[15px] text-[#5A6068] leading-relaxed">
+              数字の羅列や値動きの恐怖をそのまま再現するのではなく、役割・イベント・報酬ループに置き換えることで、判断そのものが楽しくなります。
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+            <article className="bg-white border border-[#E2DCD0] rounded-xl p-6">
+              <p className="text-xs font-mono text-[#A47A29] mb-2">01 · 銘柄をキャラクター化</p>
+              <h3 className="text-lg font-bold text-[#1C1F22] mb-2">業種＝パーティの役割</h3>
+              <p className="text-sm text-[#4E545C] leading-relaxed">
+                ハイテクは高火力の「アタッカー」、食品は暴落に強い「タンク」、製薬は新薬ニュースで跳ねる「ヒーラー」。特徴をロールで見せることで組み合わせの面白さが生まれます。
+              </p>
+            </article>
+            <article className="bg-white border border-[#E2DCD0] rounded-xl p-6">
+              <p className="text-xs font-mono text-[#A47A29] mb-2">02 · 実際のニュースを自動取得</p>
+              <h3 className="text-lg font-bold text-[#1C1F22] mb-2">銘柄別RSS＝マッチした最新ニュース</h3>
+              <p className="text-sm text-[#4E545C] leading-relaxed">
+                各銘柄に直接マッチする最新のGoogleニュースRSSを自動取得。各銘柄カードと詳細パネルに追い風・逆風トーン付きで表示します。
+              </p>
+            </article>
+            <article className="bg-white border border-[#E2DCD0] rounded-xl p-6">
+              <p className="text-xs font-mono text-[#A47A29] mb-2">03 · 良い習慣をシナジー化</p>
+              <h3 className="text-lg font-bold text-[#1C1F22] mb-2">分散・目標＝防御と成長報酬</h3>
+              <p className="text-sm text-[#4E545C] leading-relaxed">
+                3業種以上の保有で「分散防御」が発動し下落ダメージを軽減。投資クエストの達成ボーナスも活用しながら最速で10倍を目指せます。
+              </p>
+            </article>
+          </div>
+        </section>
+
+        {/* 6 Companies preview */}
+        <section id="companies" className="max-w-[1200px] mx-auto px-6 py-14 border-t border-[#E2DCD0]">
+          <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-9">
+            <div>
+              <h2 className="text-2xl font-bold tracking-tight text-[#1C1F22] mb-2">
+                現在の投資先（{roster.length}銘柄・数や内容は自由）
+              </h2>
+              <p className="text-sm text-[#5A6068]">
+                日本株・米国株・ETF・金から1銘柄以上、好きな数だけ選んだり独自の銘柄を追加できます。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenRoster}
+              className="px-4 py-2 text-xs font-bold text-[#185B43] border border-[#185B43]/40 hover:border-[#185B43] hover:bg-[#185B43]/[0.05] rounded-lg transition-colors whitespace-nowrap shrink-0 self-start md:self-auto"
+            >
+              銘柄を入れ替える / 追加する
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+            {roster.map((def) => (
+              <div key={def.id} className="bg-white border border-[#E2DCD0] rounded-xl p-5 flex flex-col">
+                <div className="flex items-start gap-3 mb-3">
+                  <SectorEmblem sector={def.sector} color={def.accentHex} size={40} />
+                  <div className="min-w-0">
+                    <p className="text-xs text-[#5A6068] truncate">
+                      {def.marketLabel} · {def.ticker} · {def.sectorLabel}
+                      {getLotSize(def) === 100 ? ' · 100株単位' : ''}
+                    </p>
+                    <h3 className="text-base font-bold text-[#1C1F22] truncate">{def.name}</h3>
+                  </div>
+                </div>
+                <p className="text-sm text-[#4E545C] leading-relaxed mb-4 flex-1">{def.roleSummary}</p>
+                <div className="pt-3 border-t border-[#EEEAE0] flex items-center justify-between text-xs text-[#5A6068] tabular-nums">
+                  <span>{def.roleTitle}</span>
+                  <span className="font-mono font-semibold text-[#1C1F22]">{formatYen(def.basePrice)}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* Rules & Difficulty Selector */}
+        <section id="rules" className="max-w-[1200px] mx-auto px-6 py-14 border-t border-[#E2DCD0]">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
+            <div className="lg:col-span-6">
+              <h2 className="text-2xl font-bold tracking-tight text-[#1C1F22] mb-4">
+                遊び方（10倍化タイムアタック）
+              </h2>
+              <ol className="space-y-4 text-sm text-[#4E545C]">
+                <li className="pb-4 border-b border-[#E2DCD0]">
+                  <span className="font-mono text-[#A47A29] mr-2">Step 1</span>
+                  <span className="font-bold text-[#1C1F22]">ニュースから手掛かりを読む</span> —
+                  銘柄カードや詳細パネルに表示されるマッチした最新ニュースを確認。5分ごとに自動更新され、いつでも手動で再取得できます。
+                </li>
+                <li className="pb-4 border-b border-[#E2DCD0]">
+                  <span className="font-mono text-[#A47A29] mr-2">Step 2</span>
+                  <span className="font-bold text-[#1C1F22]">売買を繰り返して資金を回す</span> —
+                  追い風銘柄を買い、逆風に変わったら迷わず売却して乗り換え。日本株は実際の取引と同じ100株単位で売買でき、50%・最大ボタンやキー操作（数字キー・B買・S売）で素早く操作できます。
+                </li>
+                <li className="pb-4 border-b border-[#E2DCD0]">
+                  <span className="font-mono text-[#A47A29] mr-2">Step 3</span>
+                  <span className="font-bold text-[#1C1F22]">初期資金10倍を最速で達成</span> —
+                  総資産が目標額に届いた瞬間にクリアタイムが確定します。3分以内（Sランク）を目指して記録更新に挑戦しましょう。
+                </li>
+              </ol>
+            </div>
+
+            <div id="difficulty" className="lg:col-span-6 bg-white border border-[#E2DCD0] rounded-xl p-6">
+              <h2 className="text-xl font-bold text-[#1C1F22] mb-1">難易度を選択</h2>
+              <p className="text-sm text-[#5A6068] mb-5">いつでもホームに戻って変更できます。</p>
+
+              <div className="space-y-3 mb-6">
+                {(['beginner', 'standard', 'hard'] as Difficulty[]).map((d) => {
+                  const cfg = DIFFICULTY_CONFIG[d];
+                  const active = difficulty === d;
+                  return (
+                    <button
+                      key={d}
+                      type="button"
+                      onClick={() => onSelectDifficulty(d)}
+                      className={`w-full text-left p-4 rounded-lg border transition-colors ${
+                        active
+                          ? 'border-[#185B43] bg-[#185B43]/[0.05]'
+                          : 'border-[#E2DCD0] bg-[#FAF8F3] hover:border-[#C6BEB0]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-4 mb-1">
+                        <span className="text-sm font-bold text-[#1C1F22]">{cfg.label}</span>
+                        <span className="text-xs font-mono tabular-nums text-[#5A6068]">
+                          初期資金 {formatYen(cfg.initialCash)}
+                        </span>
+                      </div>
+                      <p className="text-xs text-[#5A6068]">{cfg.subtitle}</p>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={onStartGame}
+                className="w-full py-3 px-5 text-sm font-bold text-white bg-[#185B43] hover:bg-[#124835] rounded-lg transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#185B43]"
+              >
+                {DIFFICULTY_CONFIG[difficulty].label}モードでゲームを始める
+              </button>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer className="border-t border-[#E2DCD0] py-8 mt-6">
+        <div className="max-w-[1200px] mx-auto px-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-xs text-[#5A6068]">
+          <span>カブクエスト — 学習用マーケットシミュレーション</span>
+          <span>架空の企業と相場ルールによるゲーム体験です。実際の投資助言ではありません。</span>
+        </div>
+      </footer>
+    </div>
+  );
+}
