@@ -16,11 +16,13 @@ import {
   loadPriceFeedPrefs,
   loadSelectedRosterIds,
   loadStockOverrides,
+  loadStopLossPct,
   resolveRosterDefinitions,
   saveCustomStocks,
   savePriceFeedPrefs,
   saveSelectedRosterIds,
   saveStockOverrides,
+  saveStopLossPct,
 } from './game/data';
 import {
   SavedGameSnapshot,
@@ -36,6 +38,7 @@ import {
   loadSavedGameState,
   saveGameState,
   stepRealtimeTick,
+  updateStockAvgCost,
 } from './game/engine';
 import {
   Difficulty,
@@ -69,6 +72,13 @@ export default function App() {
   const [priceFetchIntervalSec, setPriceFetchIntervalSec] = useState<PriceFetchIntervalSec>(
     () => loadPriceFeedPrefs().intervalSec
   );
+  const [stopLossPct, setStopLossPct] = useState<number>(() => loadStopLossPct());
+  const stopLossPctRef = useRef(stopLossPct);
+  stopLossPctRef.current = stopLossPct;
+  const handleChangeStopLossPct = useCallback((nextPct: number) => {
+    setStopLossPct(nextPct);
+    saveStopLossPct(nextPct);
+  }, []);
   const [savedGame, setSavedGame] = useState<SavedGameSnapshot | null>(() => loadSavedGameState());
   const [gameState, setGameState] = useState<GameState | null>(null);
   const [muted, setMuted] = useState(false);
@@ -105,10 +115,8 @@ export default function App() {
         if (!prev || prev.screen !== 'PLAYING' || prev.mode !== 'realtime' || prev.paused) {
           return prev;
         }
-        const { nextState, soundCue } = stepRealtimeTick(prev);
-        if (soundCue === 'goal') {
-          playSound('victory', prev.muted);
-        } else if (soundCue === 'crash') {
+        const { nextState, soundCue } = stepRealtimeTick(prev, stopLossPctRef.current);
+        if (soundCue === 'game_over' || soundCue === 'crash') {
           playSound('crash', prev.muted);
         } else if (soundCue === 'quest') {
           playSound('quest', prev.muted);
@@ -208,16 +216,20 @@ export default function App() {
           );
           return;
         }
-        setGameState((prev) =>
-          prev
-            ? applyLivePrices(
-                prev,
-                data.quotes!,
-                data.usdJpyRate ?? null,
-                data.fetchedAt ?? new Date().toISOString()
-              )
-            : prev
-        );
+        setGameState((prev) => {
+          if (!prev) return prev;
+          const next = applyLivePrices(
+            prev,
+            data.quotes!,
+            data.usdJpyRate ?? null,
+            data.fetchedAt ?? new Date().toISOString(),
+            stopLossPctRef.current
+          );
+          if (next.screen === 'GAME_OVER' && prev.screen !== 'GAME_OVER') {
+            playSound('crash', prev.muted);
+          }
+          return next;
+        });
         if (data.errors && data.errors.length > 0) {
           setLivePricesError(`一部銘柄の取得に失敗: ${data.errors.join(', ')}`);
         }
@@ -566,10 +578,10 @@ export default function App() {
     setGameState((prev) => {
       if (!prev) return prev;
       const prevDoneCount = prev.quests.filter((q) => q.completed).length;
-      const next = executeSell(prev, stockId, shares);
+      const next = executeSell(prev, stockId, shares, stopLossPctRef.current);
       if (next !== prev) {
-        if (next.goalAchieved && !prev.goalAchieved) {
-          playSound('victory', muted);
+        if (next.screen === 'GAME_OVER' && prev.screen !== 'GAME_OVER') {
+          playSound('crash', muted);
         } else {
           const nextDoneCount = next.quests.filter((q) => q.completed).length;
           playSound(nextDoneCount > prevDoneCount ? 'quest' : 'sell', muted);
@@ -577,6 +589,14 @@ export default function App() {
       }
       return next;
     });
+  };
+
+  const handleUpdateAvgCost = (
+    stockId: string,
+    newAvgCost: number,
+    options?: { avgCostUsd?: number }
+  ) => {
+    setGameState((prev) => (prev ? updateStockAvgCost(prev, stockId, newAvgCost, options) : prev));
   };
 
   const handleActivateSkill = (skillId: SkillId) => {
@@ -594,11 +614,11 @@ export default function App() {
     setGameState((prev) => (prev ? { ...prev, paused: !prev.paused } : prev));
   };
 
-  const handleFinishRealtime = () => {
+  const handleFinishRealtime = (reason: 'all_stop_loss' | 'manual' = 'manual') => {
     setGameState((prev) => {
       if (!prev) return prev;
-      playSound('victory', muted);
-      const next = finishRealtimeSession(prev);
+      playSound(reason === 'all_stop_loss' ? 'crash' : 'victory', muted);
+      const next = finishRealtimeSession(prev, reason);
       setHighScore(loadHighScore());
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return next;
@@ -654,6 +674,7 @@ export default function App() {
           bestClearSeconds={highScore?.bestClearSeconds ?? null}
           onBuy={handleBuy}
           onSell={handleSell}
+          onUpdateAvgCost={handleUpdateAvgCost}
           onActivateSkill={handleActivateSkill}
           onTogglePause={handleTogglePause}
           onFinishRealtime={handleFinishRealtime}
@@ -661,6 +682,8 @@ export default function App() {
           onReturnHome={handleReturnHome}
           onRestart={() => handleStartGame()}
           onOpenRoster={() => setRosterModalOpen(true)}
+          stopLossPct={stopLossPct}
+          onChangeStopLossPct={handleChangeStopLossPct}
           realNewsLoading={realNewsLoading}
           realNewsError={realNewsError}
           onFetchRealNews={handleFetchRealNews}

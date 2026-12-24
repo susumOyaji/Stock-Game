@@ -89,6 +89,7 @@ export interface StockState {
   history: number[];
   shares: number;
   avgCost: number;
+  avgCostUsd?: number;
   lastChangePct: number;
   forecastLow?: number;
   forecastHigh?: number;
@@ -186,6 +187,7 @@ export interface GameState {
   targetAssets: number;
   goalAchieved: boolean;
   goalAchievedAtTicks: number | null;
+  gameOverReason?: 'all_stop_loss' | 'manual' | null;
   xp: number;
   level: number;
   stockDefinitions: StockDefinition[];

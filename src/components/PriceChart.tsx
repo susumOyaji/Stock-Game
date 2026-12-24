@@ -76,6 +76,10 @@ export function MiniSparkline({
 interface PriceChartProps {
   history: number[];
   avgCost: number;
+  avgCostUsd?: number | null;
+  stopLossPrice?: number | null;
+  stopLossPct?: number;
+  stopLossUsd?: number | null;
   basePrice: number;
   stockName: string;
   isRealtime?: boolean;
@@ -85,6 +89,10 @@ interface PriceChartProps {
 export function PriceChart({
   history,
   avgCost,
+  avgCostUsd,
+  stopLossPrice,
+  stopLossPct,
+  stopLossUsd,
   basePrice,
   stockName,
   isRealtime = false,
@@ -100,11 +108,13 @@ export function PriceChart({
   const plotH = height - padTop - padBottom;
 
   const hasPosition = avgCost > 0;
+  const hasStopLoss = hasPosition && stopLossPrice != null && stopLossPrice > 0;
 
   const refValues = [
     ...history,
     basePrice,
     ...(hasPosition ? [avgCost] : []),
+    ...(hasStopLoss ? [stopLossPrice] : []),
   ];
 
   const rawMin = Math.min(...refValues);
@@ -137,6 +147,7 @@ export function PriceChart({
   const xEndLabel = isRealtime ? `${totalTicks}秒` : `T${history.length}`;
 
   const breakEvenY = hasPosition ? toY(avgCost) : null;
+  const stopLossY = hasStopLoss ? toY(stopLossPrice) : null;
 
   return (
     <div className="w-full overflow-hidden">
@@ -218,6 +229,12 @@ export function PriceChart({
               className="fill-[#8F681D] text-[10px] font-bold"
             >
               損益分岐 {Math.round(avgCost).toLocaleString('ja-JP')}円
+              {avgCostUsd != null && avgCostUsd > 0
+                ? ` ($${avgCostUsd.toLocaleString('en-US', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })})`
+                : ''}
             </text>
             <text
               x={width - padRight - 4}
@@ -234,6 +251,36 @@ export function PriceChart({
               className="fill-[#B84432] text-[9px] font-medium"
             >
               損失ゾーン
+            </text>
+          </g>
+        )}
+
+        {/* Stop-loss line */}
+        {stopLossY !== null && hasStopLoss && (
+          <g>
+            <line
+              x1={padLeft}
+              y1={stopLossY}
+              x2={width - padRight}
+              y2={stopLossY}
+              stroke="#B84432"
+              strokeWidth="1.4"
+              strokeDasharray="4 3"
+              strokeOpacity="0.85"
+            />
+            <text
+              x={padLeft + 6}
+              y={Math.min(padTop + plotH - 4, stopLossY + 12)}
+              textAnchor="start"
+              className="fill-[#B84432] text-[9.5px] font-bold"
+            >
+              損切り{stopLossPct ? `(-${stopLossPct}%)` : ''} {Math.round(stopLossPrice).toLocaleString('ja-JP')}円
+              {stopLossUsd != null && stopLossUsd > 0
+                ? ` ($${stopLossUsd.toLocaleString('en-US', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })})`
+                : ''}
             </text>
           </g>
         )}

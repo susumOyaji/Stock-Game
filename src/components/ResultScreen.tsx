@@ -14,7 +14,7 @@ import { PerformanceChart } from './PerformanceChart';
 interface ResultScreenProps {
   state: GameState;
   highScore: SavedHighScore | null;
-  previousBestClearSeconds: number | null;
+  previousBestClearSeconds?: number | null;
   onPlayAgain: () => void;
   onReturnHome: () => void;
 }
@@ -22,7 +22,6 @@ interface ResultScreenProps {
 export function ResultScreen({
   state,
   highScore,
-  previousBestClearSeconds,
   onPlayAgain,
   onReturnHome,
 }: ResultScreenProps) {
@@ -32,11 +31,7 @@ export function ResultScreen({
   const netProfit = finalAssets - state.initialCash;
   const returnPct = netProfit / state.initialCash;
   const multiple = finalAssets / Math.max(1, state.initialCash);
-  const clearTime = state.goalAchievedAtTicks ?? state.tickCount;
-  const isNewBestTime =
-    state.goalAchieved &&
-    state.goalAchievedAtTicks !== null &&
-    (previousBestClearSeconds === null || state.goalAchievedAtTicks < previousBestClearSeconds);
+  const isAllStopLoss = state.gameOverReason === 'all_stop_loss';
   const rank = computeFinalRank(state);
   const levelInfo = getLevelFromXp(state.xp);
 
@@ -89,11 +84,11 @@ export function ResultScreen({
           </div>
 
           <div className="md:col-span-8 space-y-4">
-            <p className="text-xs font-medium text-[#A47A29]">
-              {state.goalAchieved
-                ? `10倍達成 · ランク ${rank.grade}${isNewBestTime ? ' · 最速記録を更新！' : ''}`
-                : `途中終了 · 目標10倍まであと ${formatYen(Math.max(0, state.targetAssets - finalAssets))}`}{' '}
-              · Lv.{levelInfo.level} {levelInfo.title}
+            <p className={`text-xs font-medium ${isAllStopLoss ? 'text-[#B84432]' : 'text-[#A47A29]'}`}>
+              {isAllStopLoss
+                ? 'ゲームセット（全保有銘柄に損切りフラグ点灯）'
+                : '運用終了'}{' '}
+              · ランク {rank.grade} · Lv.{levelInfo.level} {levelInfo.title}
             </p>
             <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-[#1C1F22]">
               {rank.title}
@@ -102,19 +97,13 @@ export function ResultScreen({
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 pt-4 border-t border-[#EEEAE0] tabular-nums">
               <div>
-                <p className="text-xs text-[#5A6068] mb-0.5">
-                  {state.goalAchieved ? '10倍達成タイム' : '経過タイム'}
-                </p>
-                <p
-                  className={`text-2xl font-bold font-mono ${
-                    state.goalAchieved ? 'text-[#185B43]' : 'text-[#1C1F22]'
-                  }`}
-                >
-                  {formatElapsedPeriod(clearTime)}
+                <p className="text-xs text-[#5A6068] mb-0.5">運用時間</p>
+                <p className="text-2xl font-bold font-mono text-[#1C1F22]">
+                  {formatElapsedPeriod(state.tickCount)}
                 </p>
               </div>
               <div>
-                <p className="text-xs text-[#5A6068] mb-0.5">達成倍率 / 総資産</p>
+                <p className="text-xs text-[#5A6068] mb-0.5">最終総資産 / 倍率</p>
                 <p className="text-xl font-bold font-mono text-[#1C1F22]">
                   {multiple.toFixed(2)}倍
                 </p>
@@ -206,9 +195,7 @@ export function ResultScreen({
 
             {highScore && (
               <div className="pt-4 border-t border-[#EEEAE0] text-xs text-[#5A6068] tabular-nums">
-                {highScore.bestClearSeconds !== null && highScore.bestClearSeconds !== undefined
-                  ? `最速10倍クリア記録：${formatElapsedPeriod(highScore.bestClearSeconds)}（達成 ${highScore.tenXClearCount ?? 1}回 / 累計 ${highScore.gamesPlayed} プレイ）`
-                  : `最高到達資産：${formatYen(highScore.bestTotalAssets)}（累計 ${highScore.gamesPlayed} プレイ）`}
+                最高到達資産：{formatYen(highScore.bestTotalAssets)}（累計 {highScore.gamesPlayed} プレイ）
               </div>
             )}
 
@@ -218,7 +205,7 @@ export function ResultScreen({
                 onClick={onPlayAgain}
                 className="px-5 py-2.5 text-sm font-bold text-white bg-[#185B43] hover:bg-[#124835] rounded-lg transition-colors"
               >
-                {state.goalAchieved ? 'タイム短縮に挑戦する' : '10倍達成に再挑戦'}
+                もう一度プレイ
               </button>
               <button
                 type="button"

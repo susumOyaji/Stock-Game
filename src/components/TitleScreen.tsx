@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { DIFFICULTY_CONFIG, HERO_IMAGE_PATH, TARGET_MULTIPLIER, formatElapsedPeriod, getLotSize } from '../game/data';
+import { DIFFICULTY_CONFIG, HERO_IMAGE_PATH, formatElapsedPeriod, getLotSize } from '../game/data';
 import { SavedGameSnapshot, formatYen, getTotalAssets } from '../game/engine';
 import { Difficulty, SavedHighScore, StockDefinition } from '../game/types';
 import { SectorEmblem } from './SectorEmblem';
@@ -73,17 +73,17 @@ export function TitleScreen({
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">
             <div className="lg:col-span-5 flex flex-col justify-center">
               <p className="text-xs font-medium tracking-wide text-[#A47A29] mb-3">
-                10倍化タイムアタック · 現実時間進行
+                現実時間進行 · 損切りサバイバル
               </p>
               <h1 className="text-[clamp(2rem,3.6vw,3.1rem)] font-bold leading-[1.18] tracking-tight text-[#1C1F22] mb-5">
-                初期資金を10倍へ。
-                <br />
                 ニュースを読み、
                 <br />
-                最速で達成する。
+                リスクを守り、
+                <br />
+                資産を育てる。
               </h1>
               <p className="text-[15px] leading-[1.75] text-[#4E545C] max-w-[44ch] mb-6">
-                各銘柄にマッチする最新ニュースを手掛かりに売買を繰り返し、どれだけ短時間で初期軍資金を10倍（テンバガー）にできるかを競うシミュレーションです。追い風を見抜き、逆風で売り、資金を素早く回転させましょう。
+                各銘柄にマッチする最新ニュースを手掛かりに売買を続ける株式シミュレーションです。タイム制限はなく、全ての保有銘柄に損切りフラグが点灯した時点でゲームセットとなります。
               </p>
 
               {savedGame && (() => {
@@ -158,10 +158,7 @@ export function TitleScreen({
 
               {highScore && (
                 <p className="text-xs text-[#5A6068] tabular-nums">
-                  {highScore.bestClearSeconds !== null && highScore.bestClearSeconds !== undefined
-                    ? `10倍最速クリア ${formatElapsedPeriod(highScore.bestClearSeconds)}（達成 ${highScore.tenXClearCount ?? 1}回）`
-                    : `最高到達 ${formatYen(highScore.bestTotalAssets)}`}{' '}
-                  · プレイ {highScore.gamesPlayed}回
+                  最高到達 {formatYen(highScore.bestTotalAssets)} · プレイ {highScore.gamesPlayed}回
                 </p>
               )}
             </div>
@@ -195,17 +192,15 @@ export function TitleScreen({
               </p>
             </div>
             <div>
-              <p className="text-xs text-[#5A6068] mb-1">クリア目標（{TARGET_MULTIPLIER}倍）</p>
-              <p className="text-2xl font-bold font-mono tabular-nums text-[#185B43]">
-                {formatYen(DIFFICULTY_CONFIG[difficulty].initialCash * TARGET_MULTIPLIER)}
+              <p className="text-xs text-[#5A6068] mb-1">終了ルール</p>
+              <p className="text-2xl font-bold font-mono tabular-nums text-[#B84432]">
+                全保有損切り
               </p>
             </div>
             <div>
-              <p className="text-xs text-[#5A6068] mb-1">最速クリア記録</p>
+              <p className="text-xs text-[#5A6068] mb-1">最高到達資産</p>
               <p className="text-2xl font-bold font-mono tabular-nums text-[#A47A29]">
-                {highScore?.bestClearSeconds !== null && highScore?.bestClearSeconds !== undefined
-                  ? formatElapsedPeriod(highScore.bestClearSeconds)
-                  : '未達成'}
+                {highScore ? formatYen(highScore.bestTotalAssets) : '未記録'}
               </p>
             </div>
             <div>
@@ -245,7 +240,7 @@ export function TitleScreen({
               <p className="text-xs font-mono text-[#A47A29] mb-2">03 · 良い習慣をシナジー化</p>
               <h3 className="text-lg font-bold text-[#1C1F22] mb-2">分散・目標＝防御と成長報酬</h3>
               <p className="text-sm text-[#4E545C] leading-relaxed">
-                3業種以上の保有で「分散防御」が発動し下落ダメージを軽減。投資クエストの達成ボーナスも活用しながら最速で10倍を目指せます。
+                3業種以上の保有で「分散防御」が発動し下落ダメージを軽減。損切りラインや投資クエストも活用しながら、全銘柄が損切り状態にならないよう立ち回れます。
               </p>
             </article>
           </div>
@@ -299,7 +294,7 @@ export function TitleScreen({
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
             <div className="lg:col-span-6">
               <h2 className="text-2xl font-bold tracking-tight text-[#1C1F22] mb-4">
-                遊び方（10倍化タイムアタック）
+                遊び方（損切りサバイバル）
               </h2>
               <ol className="space-y-4 text-sm text-[#4E545C]">
                 <li className="pb-4 border-b border-[#E2DCD0]">
@@ -310,12 +305,12 @@ export function TitleScreen({
                 <li className="pb-4 border-b border-[#E2DCD0]">
                   <span className="font-mono text-[#A47A29] mr-2">Step 2</span>
                   <span className="font-bold text-[#1C1F22]">売買を繰り返して資金を回す</span> —
-                  追い風銘柄を買い、逆風に変わったら迷わず売却して乗り換え。日本株は実際の取引と同じ100株単位で売買でき、50%・最大ボタンやキー操作（数字キー・B買・S売）で素早く操作できます。
+                  追い風銘柄を買い、逆風に変わったら売却して乗り換え。日本株は100株単位と1株（単元未満）を切り替えでき、50%・最大ボタンやキー操作で素早く取引できます。
                 </li>
                 <li className="pb-4 border-b border-[#E2DCD0]">
                   <span className="font-mono text-[#A47A29] mr-2">Step 3</span>
-                  <span className="font-bold text-[#1C1F22]">初期資金10倍を最速で達成</span> —
-                  総資産が目標額に届いた瞬間にクリアタイムが確定します。3分以内（Sランク）を目指して記録更新に挑戦しましょう。
+                  <span className="font-bold text-[#1C1F22]">全ての保有銘柄に損切りフラグがつくとゲームセット</span> —
+                  タイムトライアルではありません。設定した損切りラインを全ての保有銘柄が下回った時点でゲームセットとなります。
                 </li>
               </ol>
             </div>

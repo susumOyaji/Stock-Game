@@ -57,6 +57,28 @@ export function savePriceFeedPrefs(mode: PriceFeedMode, intervalSec: PriceFetchI
   }
 }
 
+export const STOP_LOSS_OPTIONS = [0, 5, 8, 10, 15, 20] as const;
+export const STOP_LOSS_STORAGE_KEY = 'kabu_quest_stop_loss_pct_v1';
+
+export function loadStopLossPct(): number {
+  try {
+    const raw = localStorage.getItem(STOP_LOSS_STORAGE_KEY);
+    if (raw === null) return 8;
+    const num = Number(raw);
+    return (STOP_LOSS_OPTIONS as readonly number[]).includes(num) ? num : 8;
+  } catch {
+    return 8;
+  }
+}
+
+export function saveStopLossPct(pct: number): void {
+  try {
+    localStorage.setItem(STOP_LOSS_STORAGE_KEY, String(pct));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export const SPEED_INTERVAL_MS: Record<1, number> = {
   1: 1000, // Exact real-time: 1 tick per 1 real second
 };
@@ -100,7 +122,7 @@ export const DIFFICULTY_CONFIG: Record<
   beginner: {
     label: 'ビギナー',
     subtitle: '値動きが穏やかで、仕組みを学びやすい入門モード',
-    initialCash: 1000000,
+    initialCash: 3000000,
     volatilityMult: 0.78,
     crashSeverityMult: 0.7,
     skillCharges: { scan: 3, shield: 3 },
@@ -108,7 +130,7 @@ export const DIFFICULTY_CONFIG: Record<
   standard: {
     label: 'スタンダード',
     subtitle: '実在相場に近い振れ幅と、やりごたえのある標準モード',
-    initialCash: 1000000,
+    initialCash: 3000000,
     volatilityMult: 1.0,
     crashSeverityMult: 1.0,
     skillCharges: { scan: 2, shield: 2 },
@@ -116,7 +138,7 @@ export const DIFFICULTY_CONFIG: Record<
   hard: {
     label: 'ハード',
     subtitle: '急変と暴落が襲う、リスク管理が問われる上級モード',
-    initialCash: 800000,
+    initialCash: 3000000,
     volatilityMult: 1.25,
     crashSeverityMult: 1.28,
     skillCharges: { scan: 2, shield: 1 },

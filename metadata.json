@@ -1,6 +1,6 @@
 {
   "name": "カブクエスト",
-  "description": "ニュースを手掛かりに売買を繰り返し、初期軍資金をどれだけ短時間で10倍にできるかを競う株式投資シミュレーションゲーム。",
+  "description": "ニュースを手掛かりに売買を続け、全ての保有銘柄に損切りフラグが点灯するとゲームセットとなる株式投資シミュレーションゲーム。",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

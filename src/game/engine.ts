@@ -156,12 +156,6 @@ export function saveHighScore(state: GameState): SavedHighScore {
   const rank = computeFinalRank(state).grade;
   const existing = loadHighScore();
 
-  const achievedTime =
-    state.goalAchieved && state.goalAchievedAtTicks !== null ? state.goalAchievedAtTicks : null;
-  const prevBest = existing?.bestClearSeconds ?? null;
-  const isNewBestTime =
-    achievedTime !== null && (prevBest === null || achievedTime < prevBest);
-
   const updated: SavedHighScore = {
     bestTotalAssets: existing ? Math.max(existing.bestTotalAssets, totalAssets) : totalAssets,
     bestReturnPct: existing ? Math.max(existing.bestReturnPct, returnPct) : returnPct,
@@ -169,9 +163,9 @@ export function saveHighScore(state: GameState): SavedHighScore {
     bestDifficulty:
       !existing || totalAssets >= existing.bestTotalAssets ? state.difficulty : existing.bestDifficulty,
     bestMode: !existing || totalAssets >= existing.bestTotalAssets ? state.mode : existing.bestMode,
-    bestClearSeconds: isNewBestTime ? achievedTime : prevBest,
-    bestClearDifficulty: isNewBestTime ? state.difficulty : existing?.bestClearDifficulty,
-    tenXClearCount: (existing?.tenXClearCount ?? 0) + (achievedTime !== null ? 1 : 0),
+    bestClearSeconds: null,
+    bestClearDifficulty: undefined,
+    tenXClearCount: 0,
     gamesPlayed: (existing?.gamesPlayed ?? 0) + 1,
   };
 
@@ -184,21 +178,44 @@ export function saveHighScore(state: GameState): SavedHighScore {
   return updated;
 }
 
-function finalizeIfGoalReached(state: GameState): { state: GameState; justCleared: boolean } {
-  if (state.goalAchieved) return { state, justCleared: false };
-  const totalAssets = getTotalAssets(state);
-  if (totalAssets < state.targetAssets) return { state, justCleared: false };
+export function getHeldStopLossSummary(
+  state: GameState,
+  stopLossPct: number
+): { heldCount: number; flaggedCount: number; allFlagged: boolean } {
+  let heldCount = 0;
+  let flaggedCount = 0;
+  for (const def of state.stockDefinitions) {
+    const s = state.stocks[def.id];
+    if (!s || s.shares <= 0) continue;
+    heldCount++;
+    if (stopLossPct > 0 && getStopLossInfo(s, stopLossPct)?.isTriggered) {
+      flaggedCount++;
+    }
+  }
+  return {
+    heldCount,
+    flaggedCount,
+    allFlagged: stopLossPct > 0 && heldCount > 0 && flaggedCount === heldCount,
+  };
+}
 
-  const achievedState: GameState = {
+function finalizeIfAllStopLoss(
+  state: GameState,
+  stopLossPct: number
+): { state: GameState; justEnded: boolean } {
+  if (state.screen === 'GAME_OVER') return { state, justEnded: false };
+  const summary = getHeldStopLossSummary(state, stopLossPct);
+  if (!summary.allFlagged) return { state, justEnded: false };
+
+  const endedState: GameState = {
     ...state,
-    goalAchieved: true,
-    goalAchievedAtTicks: state.tickCount,
     paused: true,
     screen: 'GAME_OVER',
-    toastMessage: `目標10倍達成！クリアタイム ${formatElapsedPeriod(state.tickCount)}`,
+    gameOverReason: 'all_stop_loss',
+    toastMessage: '全ての保有銘柄に損切りフラグが点灯しました（ゲームセット）',
   };
-  saveHighScore(achievedState);
-  return { state: achievedState, justCleared: true };
+  saveHighScore(endedState);
+  return { state: endedState, justEnded: true };
 }
 
 export const LOADING_NEWS_EVENT: MarketEvent = {
@@ -255,6 +272,7 @@ export function createInitialGameState(
     targetAssets: config.initialCash * TARGET_MULTIPLIER,
     goalAchieved: false,
     goalAchievedAtTicks: null,
+    gameOverReason: null,
     xp: 0,
     level: 1,
     stockDefinitions: roster,
@@ -280,7 +298,7 @@ export function createInitialGameState(
     distinctSectorsPeak: 0,
     tradeCount: 0,
     lastSummary: null,
-    toastMessage: `目標：初期資金の10倍（${formatYen(config.initialCash * TARGET_MULTIPLIER)}）。各銘柄のマッチしたニュースを手掛かりに売買しましょう！`,
+    toastMessage: '全ての保有銘柄に損切りフラグがつくとゲームセットです。ニュースと損切りラインを見ながら運用しましょう！',
     muted,
   };
 }
@@ -307,21 +325,31 @@ export function getHeldSectorCount(state: GameState): number {
 }
 
 export function executeBuy(state: GameState, stockId: string, shares: number): GameState {
-  if (shares <= 0) return state;
+  if (!Number.isInteger(shares) || shares <= 0) return state;
   const stock = state.stocks[stockId];
   const def = state.stockDefinitions.find((d) => d.id === stockId);
   if (!stock || !def) return state;
 
   const lotSize = getLotSize(def);
-  if (shares % lotSize !== 0) return state;
 
   const cost = stock.price * shares;
   if (cost > state.cash) return state;
 
   const newShares = stock.shares + shares;
   const newAvgCost = (stock.avgCost * stock.shares + cost) / newShares;
+  const buyPriceUsd =
+    stock.nativeCurrency === 'USD' && stock.nativePrice !== undefined && stock.nativePrice > 0
+      ? stock.nativePrice
+      : stock.nativeCurrency === 'USD' && state.usdJpyRate !== null && state.usdJpyRate > 0
+        ? stock.price / state.usdJpyRate
+        : undefined;
+  const newAvgCostUsd =
+    buyPriceUsd !== undefined && (stock.shares === 0 || stock.avgCostUsd !== undefined)
+      ? Math.round((((stock.avgCostUsd ?? 0) * stock.shares + buyPriceUsd * shares) / newShares) * 100) /
+        100
+      : undefined;
   const qtyLabel =
-    lotSize === 100
+    lotSize === 100 && shares % lotSize === 0
       ? `${shares.toLocaleString('ja-JP')}株（${shares / lotSize}単元）`
       : `${shares.toLocaleString('ja-JP')}株`;
 
@@ -336,6 +364,7 @@ export function executeBuy(state: GameState, stockId: string, shares: number): G
         ...stock,
         shares: newShares,
         avgCost: newAvgCost,
+        avgCostUsd: newAvgCostUsd,
       },
     },
     tradeLog: [
@@ -353,17 +382,21 @@ export function executeBuy(state: GameState, stockId: string, shares: number): G
   };
 
   nextState.distinctSectorsPeak = Math.max(nextState.distinctSectorsPeak, getHeldSectorCount(nextState));
-  return finalizeIfGoalReached(evaluateQuests(nextState)).state;
+  return evaluateQuests(nextState);
 }
 
-export function executeSell(state: GameState, stockId: string, shares: number): GameState {
-  if (shares <= 0) return state;
+export function executeSell(
+  state: GameState,
+  stockId: string,
+  shares: number,
+  stopLossPct = 0
+): GameState {
+  if (!Number.isInteger(shares) || shares <= 0) return state;
   const stock = state.stocks[stockId];
   const def = state.stockDefinitions.find((d) => d.id === stockId);
   if (!stock || !def || stock.shares < shares) return state;
 
   const lotSize = getLotSize(def);
-  if (shares % lotSize !== 0 && shares !== stock.shares) return state;
 
   const proceeds = stock.price * shares;
   const realizedProfit = (stock.price - stock.avgCost) * shares;
@@ -386,6 +419,7 @@ export function executeSell(state: GameState, stockId: string, shares: number): 
         ...stock,
         shares: remaining,
         avgCost: remaining === 0 ? 0 : stock.avgCost,
+        avgCostUsd: remaining === 0 ? undefined : stock.avgCostUsd,
       },
     },
     tradeLog: [
@@ -403,7 +437,68 @@ export function executeSell(state: GameState, stockId: string, shares: number): 
     toastMessage: `${def.name} を ${qtyLabel} 売却（確定損益 ${formatSignedYen(realizedProfit)}）`,
   };
 
-  return finalizeIfGoalReached(evaluateQuests(nextState)).state;
+  return finalizeIfAllStopLoss(evaluateQuests(nextState), stopLossPct).state;
+}
+
+export function updateStockAvgCost(
+  state: GameState,
+  stockId: string,
+  newAvgCost: number,
+  options?: { avgCostUsd?: number }
+): GameState {
+  const stock = state.stocks[stockId];
+  const def = state.stockDefinitions.find((d) => d.id === stockId);
+  if (!stock || !def) return state;
+
+  // Allow clearing preset avgCost back to 0 only when unheld
+  if (newAvgCost === 0 && stock.shares <= 0) {
+    if (stock.avgCost === 0 && stock.avgCostUsd === undefined) return state;
+    return {
+      ...state,
+      stocks: {
+        ...state.stocks,
+        [stockId]: {
+          ...stock,
+          avgCost: 0,
+          avgCostUsd: undefined,
+        },
+      },
+      toastMessage: `${def.name} の取得単価設定を解除しました`,
+    };
+  }
+
+  if (!Number.isFinite(newAvgCost) || newAvgCost < 1 || newAvgCost > 100_000_000) {
+    return state;
+  }
+
+  const normalizedCost = Math.round(newAvgCost * 100) / 100;
+  const normalizedUsd =
+    options?.avgCostUsd !== undefined && Number.isFinite(options.avgCostUsd) && options.avgCostUsd > 0
+      ? Math.round(options.avgCostUsd * 100) / 100
+      : undefined;
+
+  if (normalizedCost === stock.avgCost && normalizedUsd === stock.avgCostUsd) return state;
+
+  const toastMessage =
+    normalizedUsd !== undefined
+      ? `${def.name} の平均取得単価を $${normalizedUsd.toLocaleString('en-US', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        })}（約${formatYen(normalizedCost)}）に${stock.shares > 0 ? '変更' : '設定'}しました`
+      : `${def.name} の平均取得単価を ${formatYen(normalizedCost)} に${stock.shares > 0 ? '変更' : '設定'}しました`;
+
+  return {
+    ...state,
+    stocks: {
+      ...state.stocks,
+      [stockId]: {
+        ...stock,
+        avgCost: normalizedCost,
+        avgCostUsd: normalizedUsd,
+      },
+    },
+    toastMessage,
+  };
 }
 
 function getEffectiveExpectedShift(
@@ -549,9 +644,12 @@ function evaluateQuests(state: GameState): GameState {
   };
 }
 
-export function stepRealtimeTick(state: GameState): {
+export function stepRealtimeTick(
+  state: GameState,
+  stopLossPct = 0
+): {
   nextState: GameState;
-  soundCue: 'goal' | 'quest' | 'crash' | 'event_shift' | null;
+  soundCue: 'game_over' | 'quest' | 'crash' | 'event_shift' | null;
 } {
   const config = DIFFICULTY_CONFIG[state.difficulty];
   const activeEvent = state.currentEvent;
@@ -677,11 +775,11 @@ export function stepRealtimeTick(state: GameState): {
   evaluated.benchmarkHistory = [...evaluated.benchmarkHistory, nextBenchmark].slice(-MAX_HISTORY_POINTS);
   evaluated.level = getLevelFromXp(evaluated.xp).level;
 
-  const { state: checkedState, justCleared } = finalizeIfGoalReached(evaluated);
+  const { state: checkedState, justEnded } = finalizeIfAllStopLoss(evaluated, stopLossPct);
 
-  let soundCue: 'goal' | 'quest' | 'crash' | 'event_shift' | null = null;
-  if (justCleared) {
-    soundCue = 'goal';
+  let soundCue: 'game_over' | 'quest' | 'crash' | 'event_shift' | null = null;
+  if (justEnded) {
+    soundCue = 'game_over';
   } else if (completedNow.length > 0) {
     soundCue = 'quest';
   } else if (eventRotated && nextEvent.isCrash) {
@@ -693,20 +791,26 @@ export function stepRealtimeTick(state: GameState): {
   return { nextState: checkedState, soundCue };
 }
 
-export function finishRealtimeSession(state: GameState): GameState {
-  saveHighScore(state);
-  return {
+export function finishRealtimeSession(
+  state: GameState,
+  reason: 'all_stop_loss' | 'manual' = 'manual'
+): GameState {
+  const endedState: GameState = {
     ...state,
     paused: true,
     screen: 'GAME_OVER',
+    gameOverReason: reason,
   };
+  saveHighScore(endedState);
+  return endedState;
 }
 
 export function applyLivePrices(
   state: GameState,
   quotes: LivePriceQuote[],
   usdJpyRate: number | null,
-  fetchedAt: string
+  fetchedAt: string,
+  stopLossPct = 0
 ): GameState {
   if (quotes.length === 0) return state;
   const quoteMap = new Map(quotes.map((q) => [q.stockId, q]));
@@ -766,7 +870,7 @@ export function applyLivePrices(
     ? [totalAssets]
     : [...updatedState.assetHistory, totalAssets].slice(-MAX_HISTORY_POINTS);
 
-  return finalizeIfGoalReached(updatedState).state;
+  return finalizeIfAllStopLoss(updatedState, stopLossPct).state;
 }
 
 export interface StockBreakEvenInfo {
@@ -777,7 +881,7 @@ export interface StockBreakEvenInfo {
 }
 
 export function getStockBreakEven(stock: StockState): StockBreakEvenInfo | null {
-  if (stock.shares <= 0 || stock.avgCost <= 0) return null;
+  if (stock.avgCost <= 0) return null;
   const simpleBreakEven = stock.avgCost;
   const diffFromSimple = stock.price - simpleBreakEven;
   const pctNeededToSimple = stock.price > 0 ? (simpleBreakEven - stock.price) / stock.price : 0;
@@ -787,6 +891,27 @@ export function getStockBreakEven(stock: StockState): StockBreakEvenInfo | null 
     diffFromSimple,
     pctNeededToSimple,
     isAboveSimple: stock.price >= simpleBreakEven,
+  };
+}
+
+export interface StopLossInfo {
+  thresholdPct: number; // positive number, e.g. 8 means -8%
+  triggerPrice: number; // avgCost * (1 - thresholdPct / 100)
+  diffPctFromCost: number; // (price - avgCost) / avgCost
+  isTriggered: boolean; // price <= triggerPrice
+  isHeld: boolean; // shares > 0
+}
+
+export function getStopLossInfo(stock: StockState, thresholdPct: number): StopLossInfo | null {
+  if (thresholdPct <= 0 || stock.avgCost <= 0) return null;
+  const triggerPrice = stock.avgCost * (1 - thresholdPct / 100);
+  const diffPctFromCost = (stock.price - stock.avgCost) / stock.avgCost;
+  return {
+    thresholdPct,
+    triggerPrice,
+    diffPctFromCost,
+    isTriggered: stock.price <= triggerPrice,
+    isHeld: stock.shares > 0,
   };
 }
 
@@ -835,54 +960,36 @@ export function computeFinalRank(state: GameState): {
 } {
   const totalAssets = getTotalAssets(state);
   const multiple = totalAssets / Math.max(1, state.initialCash);
+  const isAllStopLoss = state.gameOverReason === 'all_stop_loss';
 
-  if (state.goalAchieved && state.goalAchievedAtTicks !== null) {
-    const sec = state.goalAchievedAtTicks;
-    if (sec <= 180) {
-      return {
-        grade: 'S',
-        title: '神速のテンバガー達成',
-        comment: `わずか ${formatElapsedPeriod(sec)} で初期軍資金10倍を突破！ニュースの即断と大胆な回転売買が見事です。`,
-      };
-    }
-    if (sec <= 360) {
-      return {
-        grade: 'A',
-        title: '俊敏な相場ハンター',
-        comment: `${formatElapsedPeriod(sec)} で10倍達成！追い風ニュースへの乗り換えが的確でした。次は3分以内を目指しましょう。`,
-      };
-    }
-    if (sec <= 720) {
-      return {
-        grade: 'B',
-        title: '堅実なテンバガー達成',
-        comment: `${formatElapsedPeriod(sec)} で10倍を達成しました。逆風時の早めな利確・退避でさらにタイムを短縮できます。`,
-      };
-    }
+  if (multiple >= 2.0) {
     return {
-      grade: 'C',
-      title: '見事10倍達成！',
-      comment: `${formatElapsedPeriod(sec)} かけて最後まで10倍を達成しました。ニュース切替直後の買い替えで大幅短縮を狙えます。`,
+      grade: 'S',
+      title: isAllStopLoss ? '大幅利益でゲームセット' : '相場マスター',
+      comment: `資産を ${multiple.toFixed(2)}倍 に拡大しました！ニュース分析と損切りラインの管理が的確でした。`,
     };
   }
-
-  if (multiple >= 5) {
+  if (multiple >= 1.3) {
     return {
       grade: 'A',
-      title: `10倍まであと少し（${multiple.toFixed(2)}倍）`,
-      comment: '大きな資産成長です。追い風ニュースの業種へ早めに資金を移すと10倍到達が一気に近づきます。',
+      title: isAllStopLoss ? '利益確保でゲームセット' : '堅実な運用プレイヤー',
+      comment: `資産を ${multiple.toFixed(2)}倍 に伸ばせました。次は分散を意識してさらに下落耐性を高めてみましょう。`,
     };
   }
-  if (multiple >= 2.5) {
+  if (multiple >= 1.0) {
     return {
       grade: 'B',
-      title: `軌道に乗った投資家（${multiple.toFixed(2)}倍）`,
-      comment: '順調に資金を伸ばせています。ニュースが切り替わるたびに「追い風」と「逆風」を見直して売買を繰り返しましょう。',
+      title: isAllStopLoss ? 'ゲームセット（元本維持）' : '元本維持の安定運用',
+      comment: isAllStopLoss
+        ? '全ての保有銘柄に損切りフラグが点灯しましたが、トータルでは元本を守れました。'
+        : '元本を維持しながら運用できました。追い風銘柄と分散投資を組み合わせてみましょう。',
     };
   }
   return {
     grade: 'C',
-    title: `10倍チャレンジ途中（${multiple.toFixed(2)}倍）`,
-    comment: 'まずは市況ニュースの「追い風」銘柄を買い、逆風になったら迷わず売却して乗り換える回転売買を試してみましょう。',
+    title: isAllStopLoss ? '全銘柄損切りでゲームセット' : '運用終了',
+    comment: isAllStopLoss
+      ? '全ての保有銘柄が損切りラインを下回りました。業種の分散や、早めの利確・損切りで見直してみましょう。'
+      : '損切りラインと銘柄別ニュースを手掛かりに、逆風時のリスク管理を試してみましょう。',
   };
 }
