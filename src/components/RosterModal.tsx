@@ -9,11 +9,13 @@ interface RosterModalProps {
   selectedIds: string[];
   customStocks: StockDefinition[];
   stockOverrides: Record<string, StockDefinition>;
+  hiddenCatalogIds: string[];
   onApply: (nextIds: string[]) => void;
   onAddCustom: (stock: StockDefinition) => void;
   onUpdateStock: (stock: StockDefinition) => void;
   onResetOverride: (id: string) => void;
-  onDeleteCustom: (id: string) => void;
+  onDeleteStock: (id: string) => void;
+  onRestoreHiddenCatalog: () => void;
   onClose: () => void;
 }
 
@@ -40,11 +42,13 @@ export function RosterModal({
   selectedIds,
   customStocks,
   stockOverrides,
+  hiddenCatalogIds,
   onApply,
   onAddCustom,
   onUpdateStock,
   onResetOverride,
-  onDeleteCustom,
+  onDeleteStock,
+  onRestoreHiddenCatalog,
   onClose,
 }: RosterModalProps) {
   const [draftIds, setDraftIds] = useState<string[]>(selectedIds);
@@ -64,12 +68,15 @@ export function RosterModal({
   const [lookupMessage, setLookupMessage] = useState<string | null>(null);
   const [lookupError, setLookupError] = useState<string | null>(null);
 
-  const effectiveCatalog = STOCK_CATALOG.map((item) => stockOverrides[item.id] ?? item);
+  const effectiveCatalog = STOCK_CATALOG.filter(
+    (item) => !hiddenCatalogIds.includes(item.id)
+  ).map((item) => stockOverrides[item.id] ?? item);
   const allTargets = [...effectiveCatalog, ...customStocks];
   const filteredTargets =
     marketFilter === 'all'
       ? allTargets
       : allTargets.filter((item) => item.marketLabel === marketFilter);
+  const canDeleteAny = allTargets.length > 1;
 
   const resetFormFields = () => {
     setEditingStock(null);
@@ -147,13 +154,33 @@ export function RosterModal({
       if (data.risk) setRisk(data.risk);
       if (data.summary) setSummaryInput(data.summary);
 
+      const normalizedTicker = (data.ticker ?? query).trim().toUpperCase().replace(/\.T$/i, '');
+      const normalizedName = data.name.trim().toLowerCase();
+      const existingMatch = allTargets.find((item) => {
+        if (editingStock && item.id === editingStock.id) return false;
+        const itemTicker = item.ticker.trim().toUpperCase().replace(/\.T$/i, '');
+        if (normalizedTicker && itemTicker && normalizedTicker !== 'MYSTK' && itemTicker === normalizedTicker) {
+          return true;
+        }
+        return item.name.trim().toLowerCase() === normalizedName;
+      });
+
       const fxNote =
         data.currency === 'USD' && typeof data.nativePrice === 'number' && data.usdJpyRate
           ? `（$${data.nativePrice.toLocaleString('en-US')} × 約${data.usdJpyRate}円換算）`
           : '';
-      setLookupMessage(
-        `${data.name}（${data.symbol ?? data.ticker}）を自動入力しました · 市場：${data.marketLabel} · 株価：${formatYen(data.priceJpy)}${fxNote}`
-      );
+      if (existingMatch) {
+        const alreadyApplied = selectedIds.includes(existingMatch.id);
+        setLookupError(
+          `「${existingMatch.name}（${existingMatch.ticker}）」はすでに${
+            alreadyApplied ? '適用済み' : '一覧に登録済み'
+          }です。多重登録はできません。`
+        );
+      } else {
+        setLookupMessage(
+          `${data.name}（${data.symbol ?? data.ticker}）を自動入力しました · 市場：${data.marketLabel} · 株価：${formatYen(data.priceJpy)}${fxNote}`
+        );
+      }
     } catch {
       setLookupError('検索サーバーへの接続に失敗しました。通信環境をご確認いただくか、手入力してください。');
     } finally {
@@ -166,13 +193,38 @@ export function RosterModal({
       if (prev.includes(id)) {
         return prev.filter((x) => x !== id);
       }
-      return [...prev, id];
+      return Array.from(new Set([...prev, id]));
     });
   };
 
   const applyPreset = (ids: string[]) => {
-    setDraftIds(ids);
+    const validIds = Array.from(new Set(ids.filter((id) => allTargets.some((t) => t.id === id))));
+    setDraftIds(validIds);
   };
+
+  const normalizeTickerKey = (raw: string): string =>
+    raw.trim().toUpperCase().replace(/\.T$/i, '');
+
+  const findDuplicateStock = (
+    rawTicker: string,
+    rawName: string,
+    excludeId?: string
+  ): StockDefinition | undefined => {
+    const tickerKey = normalizeTickerKey(rawTicker);
+    const nameKey = rawName.trim().toLowerCase();
+    return allTargets.find((item) => {
+      if (excludeId && item.id === excludeId) return false;
+      const itemTickerKey = normalizeTickerKey(item.ticker);
+      if (tickerKey && tickerKey !== 'MYSTK' && itemTickerKey && itemTickerKey === tickerKey) {
+        return true;
+      }
+      return Boolean(nameKey) && item.name.trim().toLowerCase() === nameKey;
+    });
+  };
+
+  const liveDuplicate = !editingStock
+    ? findDuplicateStock(ticker, name)
+    : findDuplicateStock(ticker, name, editingStock.id);
 
   const handleCreateCustom = (e: React.FormEvent) => {
     e.preventDefault();
@@ -186,6 +238,17 @@ export function RosterModal({
     }
     if (!Number.isFinite(parsedPrice) || parsedPrice < 100 || parsedPrice > 1000000) {
       setFormError('参考株価は 100円 〜 1,000,000円 の間で入力してください。');
+      return;
+    }
+
+    const dup = findDuplicateStock(trimmedTicker, trimmedName, editingStock?.id);
+    if (dup) {
+      const alreadyApplied = selectedIds.includes(dup.id);
+      setFormError(
+        `「${dup.name}（${dup.ticker}）」はすでに${
+          alreadyApplied ? '適用済み' : '一覧に登録済み'
+        }です。多重登録はできません。`
+      );
       return;
     }
 
@@ -341,33 +404,48 @@ export function RosterModal({
         <div className="flex-1 overflow-y-auto p-6">
           {tab === 'catalog' ? (
             <div className="space-y-4">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {['all', '日本株', '米国株', '米国ETF', '投資信託', 'コモディティ', 'カスタム'].map((m) => (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {['all', '日本株', '米国株', '米国ETF', '投資信託', 'コモディティ', 'カスタム'].map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setMarketFilter(m)}
+                      className={`px-2.5 py-1 text-xs rounded-md transition-colors whitespace-nowrap ${
+                        marketFilter === m
+                          ? 'bg-[#1C1F22] text-white font-medium'
+                          : 'text-[#5A6068] hover:bg-[#F2EEE5]'
+                      }`}
+                    >
+                      {m === 'all' ? 'すべて' : m}
+                    </button>
+                  ))}
+                </div>
+                {hiddenCatalogIds.length > 0 && (
                   <button
-                    key={m}
                     type="button"
-                    onClick={() => setMarketFilter(m)}
-                    className={`px-2.5 py-1 text-xs rounded-md transition-colors whitespace-nowrap ${
-                      marketFilter === m
-                        ? 'bg-[#1C1F22] text-white font-medium'
-                        : 'text-[#5A6068] hover:bg-[#F2EEE5]'
-                    }`}
+                    onClick={onRestoreHiddenCatalog}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#254E70] hover:underline whitespace-nowrap"
                   >
-                    {m === 'all' ? 'すべて' : m}
+                    <RotateCcw className="w-3 h-3" />
+                    削除した銘柄を戻す（{hiddenCatalogIds.length}件）
                   </button>
-                ))}
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                 {filteredTargets.map((item) => {
                   const selected = draftIds.includes(item.id);
+                  const isApplied = selectedIds.includes(item.id);
                   return (
                     <div
                       key={item.id}
                       className={`rounded-xl border p-3.5 transition-colors flex flex-col justify-between gap-2 ${
                         selected
                           ? 'border-[#185B43] bg-[#185B43]/[0.05]'
-                          : 'border-[#E2DCD0] bg-white'
+                          : isApplied
+                            ? 'border-[#254E70]/35 bg-[#254E70]/[0.03]'
+                            : 'border-[#E2DCD0] bg-white'
                       }`}
                     >
                       <button
@@ -379,9 +457,16 @@ export function RosterModal({
                           <div className="flex items-center gap-2.5 min-w-0">
                             <SectorEmblem sector={item.sector} color={item.accentHex} size={32} />
                             <div className="min-w-0">
-                              <p className="text-[11px] text-[#5A6068] truncate">
-                                {item.marketLabel} · {item.ticker}
-                              </p>
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <p className="text-[11px] text-[#5A6068] truncate">
+                                  {item.marketLabel} · {item.ticker}
+                                </p>
+                                {isApplied && (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-[#185B43]/12 text-[#185B43] whitespace-nowrap shrink-0">
+                                    適用済み
+                                  </span>
+                                )}
+                              </div>
                               <p className="text-sm font-bold text-[#1C1F22] truncate">{item.name}</p>
                             </div>
                           </div>
@@ -414,32 +499,33 @@ export function RosterModal({
                             編集
                           </button>
                           {!item.isCustom && stockOverrides[item.id] && (
-                            <span className="text-[10px] text-[#8F681D] font-medium">編集済み</span>
+                            <button
+                              type="button"
+                              onClick={() => onResetOverride(item.id)}
+                              className="inline-flex items-center gap-1 text-[#5A6068] hover:text-[#1C1F22] hover:underline whitespace-nowrap"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              初期値
+                            </button>
                           )}
                         </div>
 
-                        {item.isCustom ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDraftIds((prev) => prev.filter((x) => x !== item.id));
-                              onDeleteCustom(item.id);
-                            }}
-                            className="inline-flex items-center gap-1 text-[#B84432] hover:underline whitespace-nowrap"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                            削除
-                          </button>
-                        ) : stockOverrides[item.id] ? (
-                          <button
-                            type="button"
-                            onClick={() => onResetOverride(item.id)}
-                            className="inline-flex items-center gap-1 text-[#5A6068] hover:text-[#1C1F22] hover:underline whitespace-nowrap"
-                          >
-                            <RotateCcw className="w-3 h-3" />
-                            初期値
-                          </button>
-                        ) : null}
+                        <button
+                          type="button"
+                          disabled={!canDeleteAny}
+                          onClick={() => {
+                            if (!canDeleteAny) return;
+                            setDraftIds((prev) => prev.filter((x) => x !== item.id));
+                            if (editingStock?.id === item.id) resetFormFields();
+                            onDeleteStock(item.id);
+                          }}
+                          aria-label={`${item.name} を削除`}
+                          title={canDeleteAny ? `${item.name} を削除` : '最低1銘柄は残す必要があります'}
+                          className="inline-flex items-center gap-1 text-[#B84432] hover:underline disabled:opacity-40 disabled:cursor-not-allowed disabled:no-underline whitespace-nowrap"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          削除
+                        </button>
                       </div>
                     </div>
                   );
@@ -608,6 +694,13 @@ export function RosterModal({
                 />
               </label>
 
+              {liveDuplicate && (
+                <p role="alert" className="text-xs text-[#B84432] font-medium">
+                  「{liveDuplicate.name}（{liveDuplicate.ticker}）」はすでに
+                  {selectedIds.includes(liveDuplicate.id) ? '適用済み' : '一覧に登録済み'}
+                  です。多重登録はできません。
+                </p>
+              )}
               {formError && <p className="text-xs text-[#B84432] font-medium">{formError}</p>}
 
               <div className="flex items-center gap-2">
@@ -626,9 +719,16 @@ export function RosterModal({
                 )}
                 <button
                   type="submit"
-                  className="flex-1 py-2.5 px-4 text-sm font-bold text-white bg-[#185B43] hover:bg-[#124835] rounded-lg transition-colors"
+                  disabled={Boolean(liveDuplicate)}
+                  className="flex-1 py-2.5 px-4 text-sm font-bold text-white bg-[#185B43] hover:bg-[#124835] disabled:bg-[#CFC8B8] disabled:text-[#6E6A61] disabled:cursor-not-allowed rounded-lg transition-colors"
                 >
-                  {editingStock ? '変更を保存する' : 'この銘柄を追加して選択枠に入れる'}
+                  {liveDuplicate
+                    ? selectedIds.includes(liveDuplicate.id)
+                      ? 'すでに適用済みです'
+                      : 'すでに登録済みです'
+                    : editingStock
+                      ? '変更を保存する'
+                      : 'この銘柄を追加して選択枠に入れる'}
                 </button>
               </div>
             </form>
@@ -653,7 +753,7 @@ export function RosterModal({
               type="button"
               disabled={!canSave}
               onClick={() => {
-                onApply(draftIds);
+                onApply(Array.from(new Set(draftIds)));
                 onClose();
               }}
               className="px-5 py-2 text-xs font-bold text-white bg-[#185B43] hover:bg-[#124835] disabled:bg-[#CFC8B8] disabled:cursor-not-allowed rounded-lg transition-colors"

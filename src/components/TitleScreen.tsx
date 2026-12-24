@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { DIFFICULTY_CONFIG, HERO_IMAGE_PATH, formatElapsedPeriod, getLotSize } from '../game/data';
-import { SavedGameSnapshot, formatYen, getTotalAssets } from '../game/engine';
+import { SavedGameSnapshot, formatYen, getPortfolioSummary, getTotalAcquisitionCost } from '../game/engine';
 import { Difficulty, SavedHighScore, StockDefinition } from '../game/types';
 import { SectorEmblem } from './SectorEmblem';
 
@@ -88,8 +88,7 @@ export function TitleScreen({
 
               {savedGame && (() => {
                 const st = savedGame.state;
-                const savedTotal = getTotalAssets(st);
-                const savedMultiple = savedTotal / Math.max(1, st.initialCash);
+                const savedSummary = getPortfolioSummary(st);
                 const savedDate = new Date(savedGame.savedAt).toLocaleString('ja-JP', {
                   month: 'numeric',
                   day: 'numeric',
@@ -107,11 +106,22 @@ export function TitleScreen({
                       <span className="font-mono font-bold text-[#1C1F22]">
                         {formatElapsedPeriod(st.tickCount)}
                       </span>{' '}
-                      · 資産{' '}
-                      <span className="font-mono font-bold text-[#1C1F22]">
-                        {formatYen(savedTotal)}
-                      </span>
-                      （{savedMultiple.toFixed(2)}倍）· 売買 {st.tradeCount}回
+                      {savedSummary.acquisitionCost > 0 && savedSummary.multiple !== null ? (
+                        <>
+                          · 評価額{' '}
+                          <span className="font-mono font-bold text-[#1C1F22]">
+                            {formatYen(savedSummary.marketValue)}
+                          </span>
+                          （{savedSummary.multiple.toFixed(2)}倍 / 取得総額{' '}
+                          {formatYen(savedSummary.acquisitionCost)}）
+                        </>
+                      ) : (
+                        <>
+                          · 取得総額{' '}
+                          <span className="font-mono font-bold text-[#1C1F22]">¥0</span>
+                        </>
+                      )}{' '}
+                      · 売買 {st.tradeCount}回
                     </p>
                     <div className="flex flex-wrap items-center gap-2.5">
                       <button
@@ -186,9 +196,9 @@ export function TitleScreen({
           {/* 4-column summary strip directly below hero */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-6 mt-10 pt-8 border-t border-[#E2DCD0]">
             <div>
-              <p className="text-xs text-[#5A6068] mb-1">初期軍資金</p>
+              <p className="text-xs text-[#5A6068] mb-1">取得総額</p>
               <p className="text-2xl font-bold font-mono tabular-nums text-[#1C1F22]">
-                {formatYen(DIFFICULTY_CONFIG[difficulty].initialCash)}
+                {formatYen(savedGame ? getTotalAcquisitionCost(savedGame.state) : 0)}
               </p>
             </div>
             <div>
@@ -336,9 +346,6 @@ export function TitleScreen({
                     >
                       <div className="flex items-center justify-between gap-4 mb-1">
                         <span className="text-sm font-bold text-[#1C1F22]">{cfg.label}</span>
-                        <span className="text-xs font-mono tabular-nums text-[#5A6068]">
-                          初期資金 {formatYen(cfg.initialCash)}
-                        </span>
                       </div>
                       <p className="text-xs text-[#5A6068]">{cfg.subtitle}</p>
                     </button>

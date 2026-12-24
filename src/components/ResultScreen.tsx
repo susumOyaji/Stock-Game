@@ -6,7 +6,7 @@ import {
   formatSignedPct,
   formatSignedYen,
   formatYen,
-  getTotalAssets,
+  getPortfolioSummary,
 } from '../game/engine';
 import { GameState, SavedHighScore } from '../game/types';
 import { PerformanceChart } from './PerformanceChart';
@@ -27,10 +27,10 @@ export function ResultScreen({
 }: ResultScreenProps) {
   const [trophyFailed, setTrophyFailed] = useState(false);
 
-  const finalAssets = getTotalAssets(state);
-  const netProfit = finalAssets - state.initialCash;
-  const returnPct = netProfit / state.initialCash;
-  const multiple = finalAssets / Math.max(1, state.initialCash);
+  const summary = getPortfolioSummary(state);
+  const netProfit = summary.unrealizedProfit;
+  const returnPct = summary.returnPct;
+  const multiple = summary.multiple;
   const isAllStopLoss = state.gameOverReason === 'all_stop_loss';
   const rank = computeFinalRank(state);
   const levelInfo = getLevelFromXp(state.xp);
@@ -103,11 +103,13 @@ export function ResultScreen({
                 </p>
               </div>
               <div>
-                <p className="text-xs text-[#5A6068] mb-0.5">最終総資産 / 倍率</p>
+                <p className="text-xs text-[#5A6068] mb-0.5">最終評価額 / 倍率</p>
                 <p className="text-xl font-bold font-mono text-[#1C1F22]">
-                  {multiple.toFixed(2)}倍
+                  {multiple !== null ? `${multiple.toFixed(2)}倍` : '—'}
                 </p>
-                <p className="text-[11px] font-mono text-[#5A6068]">{formatYen(finalAssets)}</p>
+                <p className="text-[11px] font-mono text-[#5A6068]">
+                  {formatYen(summary.marketValue)} / 取得総額 {formatYen(summary.acquisitionCost)}
+                </p>
               </div>
               <div>
                 <p className="text-xs text-[#5A6068] mb-0.5">トータル損益</p>

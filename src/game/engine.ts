@@ -152,7 +152,11 @@ export function loadHighScore(): SavedHighScore | null {
 
 export function saveHighScore(state: GameState): SavedHighScore {
   const totalAssets = getTotalAssets(state);
-  const returnPct = ((totalAssets - state.initialCash) / state.initialCash) * 100;
+  const summary = getPortfolioSummary(state);
+  const returnPct =
+    summary.acquisitionCost > 0
+      ? summary.returnPct * 100
+      : ((totalAssets - state.initialCash) / state.initialCash) * 100;
   const rank = computeFinalRank(state).grade;
   const existing = loadHighScore();
 
@@ -303,11 +307,89 @@ export function createInitialGameState(
   };
 }
 
+export function applyRosterUpdate(
+  state: GameState,
+  nextRoster: StockDefinition[]
+): GameState {
+  const nextStocks: Record<string, StockState> = {};
+  const nextStockNews: GameState['stockNews'] = {};
+  let addedCount = 0;
+
+  for (const def of nextRoster) {
+    const existing = state.stocks[def.id];
+    if (existing) {
+      nextStocks[def.id] = existing;
+    } else {
+      addedCount++;
+      nextStocks[def.id] = {
+        id: def.id,
+        price: def.basePrice,
+        prevPrice: def.basePrice,
+        history: [def.basePrice],
+        shares: 0,
+        avgCost: 0,
+        lastChangePct: 0,
+      };
+    }
+    if (state.stockNews[def.id]) {
+      nextStockNews[def.id] = state.stockNews[def.id];
+    }
+  }
+
+  const prevIds = new Set(state.stockDefinitions.map((d) => d.id));
+  const removedCount = state.stockDefinitions.filter(
+    (d) => !nextRoster.some((n) => n.id === d.id)
+  ).length;
+  const hasChanged =
+    addedCount > 0 ||
+    removedCount > 0 ||
+    nextRoster.length !== prevIds.size ||
+    nextRoster.some((d, idx) => state.stockDefinitions[idx]?.id !== d.id);
+
+  if (!hasChanged) {
+    return {
+      ...state,
+      toastMessage: `適用中の ${nextRoster.length} 銘柄に変更はありません（保有株数・取得単価を保持しています）`,
+    };
+  }
+
+  return {
+    ...state,
+    stockDefinitions: nextRoster,
+    stocks: nextStocks,
+    stockNews: nextStockNews,
+    toastMessage: `投資先を更新しました（${nextRoster.length}銘柄 · 適用済み銘柄の内容は保持）`,
+  };
+}
+
 export function getPortfolioValue(state: GameState): number {
   return state.stockDefinitions.reduce((sum, def) => {
     const s = state.stocks[def.id];
     return sum + (s ? s.shares * s.price : 0);
   }, 0);
+}
+
+export function getTotalAcquisitionCost(state: GameState): number {
+  return state.stockDefinitions.reduce((sum, def) => {
+    const s = state.stocks[def.id];
+    if (!s || s.shares <= 0 || s.avgCost <= 0) return sum;
+    return sum + s.shares * s.avgCost;
+  }, 0);
+}
+
+export function getPortfolioSummary(state: GameState): {
+  acquisitionCost: number;
+  marketValue: number;
+  unrealizedProfit: number;
+  returnPct: number;
+  multiple: number | null;
+} {
+  const acquisitionCost = getTotalAcquisitionCost(state);
+  const marketValue = getPortfolioValue(state);
+  const unrealizedProfit = acquisitionCost > 0 ? marketValue - acquisitionCost : 0;
+  const returnPct = acquisitionCost > 0 ? unrealizedProfit / acquisitionCost : 0;
+  const multiple = acquisitionCost > 0 ? marketValue / acquisitionCost : null;
+  return { acquisitionCost, marketValue, unrealizedProfit, returnPct, multiple };
 }
 
 export function getTotalAssets(state: GameState): number {
@@ -333,7 +415,6 @@ export function executeBuy(state: GameState, stockId: string, shares: number): G
   const lotSize = getLotSize(def);
 
   const cost = stock.price * shares;
-  if (cost > state.cash) return state;
 
   const newShares = stock.shares + shares;
   const newAvgCost = (stock.avgCost * stock.shares + cost) / newShares;
@@ -355,7 +436,7 @@ export function executeBuy(state: GameState, stockId: string, shares: number): G
 
   const nextState: GameState = {
     ...state,
-    cash: state.cash - cost,
+    cash: Math.max(0, state.cash - cost),
     tradeCount: state.tradeCount + 1,
     xp: state.xp + 12,
     stocks: {
@@ -495,6 +576,49 @@ export function updateStockAvgCost(
         ...stock,
         avgCost: normalizedCost,
         avgCostUsd: normalizedUsd,
+      },
+    },
+    toastMessage,
+  };
+}
+
+export function updateStockShares(
+  state: GameState,
+  stockId: string,
+  newShares: number
+): GameState {
+  const stock = state.stocks[stockId];
+  const def = state.stockDefinitions.find((d) => d.id === stockId);
+  if (!stock || !def) return state;
+
+  if (!Number.isFinite(newShares) || !Number.isInteger(newShares) || newShares < 0 || newShares > 100_000_000) {
+    return state;
+  }
+
+  if (newShares === stock.shares) return state;
+
+  const shouldInitAvgCost = newShares > 0 && stock.avgCost <= 0;
+  const nextAvgCost = shouldInitAvgCost ? stock.price : stock.avgCost;
+  const nextAvgCostUsd = shouldInitAvgCost
+    ? stock.nativeCurrency === 'USD' && stock.nativePrice && stock.nativePrice > 0
+      ? stock.nativePrice
+      : undefined
+    : stock.avgCostUsd;
+
+  const toastMessage =
+    newShares === 0
+      ? `${def.name} の保有株数を 0 株にしました`
+      : `${def.name} の保有株数を ${newShares.toLocaleString('ja-JP')} 株に${stock.shares > 0 ? '変更' : '設定'}しました`;
+
+  return {
+    ...state,
+    stocks: {
+      ...state.stocks,
+      [stockId]: {
+        ...stock,
+        shares: newShares,
+        avgCost: nextAvgCost,
+        avgCostUsd: nextAvgCostUsd,
       },
     },
     toastMessage,
@@ -958,22 +1082,22 @@ export function computeFinalRank(state: GameState): {
   title: string;
   comment: string;
 } {
-  const totalAssets = getTotalAssets(state);
-  const multiple = totalAssets / Math.max(1, state.initialCash);
+  const summary = getPortfolioSummary(state);
+  const multiple = summary.multiple ?? 1;
   const isAllStopLoss = state.gameOverReason === 'all_stop_loss';
 
   if (multiple >= 2.0) {
     return {
       grade: 'S',
       title: isAllStopLoss ? '大幅利益でゲームセット' : '相場マスター',
-      comment: `資産を ${multiple.toFixed(2)}倍 に拡大しました！ニュース分析と損切りラインの管理が的確でした。`,
+      comment: `取得総額に対して ${multiple.toFixed(2)}倍 に拡大しました！ニュース分析と損切りラインの管理が的確でした。`,
     };
   }
   if (multiple >= 1.3) {
     return {
       grade: 'A',
       title: isAllStopLoss ? '利益確保でゲームセット' : '堅実な運用プレイヤー',
-      comment: `資産を ${multiple.toFixed(2)}倍 に伸ばせました。次は分散を意識してさらに下落耐性を高めてみましょう。`,
+      comment: `取得総額に対して ${multiple.toFixed(2)}倍 に伸ばせました。次は分散を意識してさらに下落耐性を高めてみましょう。`,
     };
   }
   if (multiple >= 1.0) {
@@ -981,8 +1105,8 @@ export function computeFinalRank(state: GameState): {
       grade: 'B',
       title: isAllStopLoss ? 'ゲームセット（元本維持）' : '元本維持の安定運用',
       comment: isAllStopLoss
-        ? '全ての保有銘柄に損切りフラグが点灯しましたが、トータルでは元本を守れました。'
-        : '元本を維持しながら運用できました。追い風銘柄と分散投資を組み合わせてみましょう。',
+        ? '全ての保有銘柄に損切りフラグが点灯しましたが、取得総額に対して元本を守れました。'
+        : '取得総額を維持しながら運用できました。追い風銘柄と分散投資を組み合わせてみましょう。',
     };
   }
   return {

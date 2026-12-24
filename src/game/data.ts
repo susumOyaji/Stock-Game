@@ -410,6 +410,26 @@ export const INVESTOR_PRESETS: Array<{
 export const CUSTOM_STOCKS_STORAGE_KEY = 'kabu_quest_custom_stocks_v1';
 export const SELECTED_ROSTER_STORAGE_KEY = 'kabu_quest_selected_roster_v1';
 export const STOCK_OVERRIDES_STORAGE_KEY = 'kabu_quest_stock_overrides_v1';
+export const HIDDEN_CATALOG_STORAGE_KEY = 'kabu_quest_hidden_catalog_v1';
+
+export function loadHiddenCatalogIds(): string[] {
+  try {
+    const raw = localStorage.getItem(HIDDEN_CATALOG_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveHiddenCatalogIds(ids: string[]): void {
+  try {
+    localStorage.setItem(HIDDEN_CATALOG_STORAGE_KEY, JSON.stringify(ids));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function loadCustomStocks(): StockDefinition[] {
   try {

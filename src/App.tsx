@@ -13,12 +13,14 @@ import {
   SPEED_INTERVAL_MS,
   STOCK_CATALOG,
   loadCustomStocks,
+  loadHiddenCatalogIds,
   loadPriceFeedPrefs,
   loadSelectedRosterIds,
   loadStockOverrides,
   loadStopLossPct,
   resolveRosterDefinitions,
   saveCustomStocks,
+  saveHiddenCatalogIds,
   savePriceFeedPrefs,
   saveSelectedRosterIds,
   saveStockOverrides,
@@ -29,6 +31,7 @@ import {
   activateSkill,
   applyLivePrices,
   applyRealNewsDeck,
+  applyRosterUpdate,
   clearSavedGameState,
   createInitialGameState,
   executeBuy,
@@ -39,6 +42,7 @@ import {
   saveGameState,
   stepRealtimeTick,
   updateStockAvgCost,
+  updateStockShares,
 } from './game/engine';
 import {
   Difficulty,
@@ -62,6 +66,7 @@ export default function App() {
   const [stockOverrides, setStockOverrides] = useState<Record<string, StockDefinition>>(() =>
     loadStockOverrides()
   );
+  const [hiddenCatalogIds, setHiddenCatalogIds] = useState<string[]>(() => loadHiddenCatalogIds());
   const [selectedRosterIds, setSelectedRosterIds] = useState<string[]>(() => loadSelectedRosterIds());
   const [rosterModalOpen, setRosterModalOpen] = useState(false);
   const [highScore, setHighScore] = useState<SavedHighScore | null>(() => loadHighScore());
@@ -170,13 +175,6 @@ export default function App() {
       if (e.key === 'Escape' && rosterModalOpen) {
         setRosterModalOpen(false);
         return;
-      }
-      if (e.key === ' ' && !rosterModalOpen && gameState?.screen === 'PLAYING' && gameState.mode === 'realtime') {
-        const tag = (e.target as HTMLElement | null)?.tagName;
-        if (tag !== 'BUTTON' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'A' && tag !== 'SELECT') {
-          e.preventDefault();
-          handleTogglePause();
-        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -467,34 +465,50 @@ export default function App() {
   };
 
   const handleApplyRoster = (nextIds: string[]) => {
-    setSelectedRosterIds(nextIds);
-    saveSelectedRosterIds(nextIds);
-    const nextRoster = resolveRosterDefinitions(nextIds, customStocks, stockOverrides);
+    const dedupedIds = Array.from(new Set(nextIds));
+    setSelectedRosterIds(dedupedIds);
+    saveSelectedRosterIds(dedupedIds);
+    const nextRoster = resolveRosterDefinitions(dedupedIds, customStocks, stockOverrides);
     if (gameState) {
-      setNextPriceFetchInSec(priceFetchIntervalSec);
-      setGameState(
-        createInitialGameState(
-          difficulty,
-          muted,
-          mode,
-          nextRoster,
-          priceFeedMode,
-          priceFetchIntervalSec
-        )
-      );
-      if (priceFeedMode === 'yahoo') {
-        void fetchLivePrices(nextRoster, false);
+      const hasAdded = nextRoster.some((d) => !gameState.stocks[d.id]);
+      setGameState((prev) => (prev ? applyRosterUpdate(prev, nextRoster) : prev));
+      if (hasAdded) {
+        if (priceFeedMode === 'yahoo') {
+          setNextPriceFetchInSec(priceFetchIntervalSec);
+          void fetchLivePrices(nextRoster, false);
+        }
+        void fetchMarketNews(nextRoster, {
+          forceRefresh: false,
+          silent: true,
+          forceReplaceCurrent: false,
+        });
       }
-      void fetchMarketNews(nextRoster, {
-        forceRefresh: false,
-        silent: true,
-        forceReplaceCurrent: true,
-      });
     }
   };
 
   const handleAddCustomStock = (stock: StockDefinition) => {
     setCustomStocks((prev) => {
+      const targetTicker = stock.ticker.trim().toUpperCase().replace(/\.T$/i, '');
+      const targetName = stock.name.trim().toLowerCase();
+      const catalogExists = STOCK_CATALOG.filter((s) => !hiddenCatalogIds.includes(s.id)).some(
+        (item) => {
+          const effective = stockOverrides[item.id] ?? item;
+          const itemTicker = effective.ticker.trim().toUpperCase().replace(/\.T$/i, '');
+          return (
+            (targetTicker && targetTicker !== 'MYSTK' && itemTicker === targetTicker) ||
+            effective.name.trim().toLowerCase() === targetName
+          );
+        }
+      );
+      const customExists = prev.some((item) => {
+        if (item.id === stock.id) return true;
+        const itemTicker = item.ticker.trim().toUpperCase().replace(/\.T$/i, '');
+        return (
+          (targetTicker && targetTicker !== 'MYSTK' && itemTicker === targetTicker) ||
+          item.name.trim().toLowerCase() === targetName
+        );
+      });
+      if (catalogExists || customExists) return prev;
       const next = [...prev, stock];
       saveCustomStocks(next);
       return next;
@@ -549,12 +563,36 @@ export default function App() {
     }
   };
 
-  const handleDeleteCustomStock = (id: string) => {
-    setCustomStocks((prev) => {
-      const next = prev.filter((s) => s.id !== id);
-      saveCustomStocks(next);
-      return next;
+  const handleDeleteStock = (id: string) => {
+    const isCustom = customStocks.some((s) => s.id === id);
+    if (isCustom) {
+      setCustomStocks((prev) => {
+        const next = prev.filter((s) => s.id !== id);
+        saveCustomStocks(next);
+        return next;
+      });
+    } else {
+      setHiddenCatalogIds((prev) => {
+        if (prev.includes(id)) return prev;
+        const next = [...prev, id];
+        saveHiddenCatalogIds(next);
+        return next;
+      });
+    }
+    setSelectedRosterIds((prev) => {
+      if (!prev.includes(id)) return prev;
+      const next = prev.filter((x) => x !== id);
+      if (next.length >= 1) {
+        saveSelectedRosterIds(next);
+        return next;
+      }
+      return prev;
     });
+  };
+
+  const handleRestoreHiddenCatalog = () => {
+    setHiddenCatalogIds([]);
+    saveHiddenCatalogIds([]);
   };
 
   const handleBuy = (stockId: string, shares: number) => {
@@ -599,6 +637,10 @@ export default function App() {
     setGameState((prev) => (prev ? updateStockAvgCost(prev, stockId, newAvgCost, options) : prev));
   };
 
+  const handleUpdateShares = (stockId: string, newShares: number) => {
+    setGameState((prev) => (prev ? updateStockShares(prev, stockId, newShares) : prev));
+  };
+
   const handleActivateSkill = (skillId: SkillId) => {
     setGameState((prev) => {
       if (!prev) return prev;
@@ -608,10 +650,6 @@ export default function App() {
       }
       return next;
     });
-  };
-
-  const handleTogglePause = () => {
-    setGameState((prev) => (prev ? { ...prev, paused: !prev.paused } : prev));
   };
 
   const handleFinishRealtime = (reason: 'all_stop_loss' | 'manual' = 'manual') => {
@@ -675,8 +713,8 @@ export default function App() {
           onBuy={handleBuy}
           onSell={handleSell}
           onUpdateAvgCost={handleUpdateAvgCost}
+          onUpdateShares={handleUpdateShares}
           onActivateSkill={handleActivateSkill}
-          onTogglePause={handleTogglePause}
           onFinishRealtime={handleFinishRealtime}
           onToggleMute={handleToggleMute}
           onReturnHome={handleReturnHome}
@@ -700,11 +738,13 @@ export default function App() {
           selectedIds={selectedRosterIds}
           customStocks={customStocks}
           stockOverrides={stockOverrides}
+          hiddenCatalogIds={hiddenCatalogIds}
           onApply={handleApplyRoster}
           onAddCustom={handleAddCustomStock}
           onUpdateStock={handleUpdateStock}
           onResetOverride={handleResetOverride}
-          onDeleteCustom={handleDeleteCustomStock}
+          onDeleteStock={handleDeleteStock}
+          onRestoreHiddenCatalog={handleRestoreHiddenCatalog}
           onClose={() => setRosterModalOpen(false)}
         />
       )}
