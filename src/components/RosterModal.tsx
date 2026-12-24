@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Check, Loader2, PenLine, Plus, RotateCcw, Search, Trash2, X } from 'lucide-react';
 import { INVESTOR_PRESETS, STOCK_CATALOG } from '../game/data';
 import { formatYen } from '../game/engine';
+import { formatSummaryToJa } from '../game/marketTermsJa';
 import { SectorId, StockDefinition } from '../game/types';
 import { SectorEmblem } from './SectorEmblem';
 
@@ -100,7 +101,7 @@ export function RosterModal({
     setSector(item.sector);
     setPriceInput(String(item.basePrice));
     setRisk(inferRiskProfile(item.volatility));
-    setSummaryInput(item.roleSummary);
+    setSummaryInput(formatSummaryToJa(item.roleSummary));
     setFormError(null);
     setLookupMessage(null);
     setLookupError(null);
@@ -152,7 +153,7 @@ export function RosterModal({
       if (data.sector) setSector(data.sector);
       setPriceInput(String(data.priceJpy));
       if (data.risk) setRisk(data.risk);
-      if (data.summary) setSummaryInput(data.summary);
+      if (data.summary) setSummaryInput(formatSummaryToJa(data.summary));
 
       const normalizedTicker = (data.ticker ?? query).trim().toUpperCase().replace(/\.T$/i, '');
       const normalizedName = data.name.trim().toLowerCase();

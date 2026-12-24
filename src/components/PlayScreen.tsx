@@ -25,6 +25,7 @@ import {
   getLevelFromXp,
   getLotSize,
 } from '../game/data';
+import { formatSummaryToJa } from '../game/marketTermsJa';
 import {
   formatSignedPct,
   formatSignedYen,
@@ -1311,7 +1312,9 @@ export function PlayScreen({
               )}
             </div>
 
-            <p className="text-xs text-[#4E545C] leading-relaxed">{selectedDef.roleSummary}</p>
+            <p className="text-xs text-[#4E545C] leading-relaxed">
+              {formatSummaryToJa(selectedDef.roleSummary)}
+            </p>
 
             {/* Position Stats */}
             <div className="py-3 border-y border-[#EEEAE0] space-y-2.5">

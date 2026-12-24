@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { DIFFICULTY_CONFIG, HERO_IMAGE_PATH, formatElapsedPeriod, getLotSize } from '../game/data';
+import { formatSummaryToJa } from '../game/marketTermsJa';
 import { SavedGameSnapshot, formatYen, getPortfolioSummary, getTotalAcquisitionCost } from '../game/engine';
 import { Difficulty, SavedHighScore, StockDefinition } from '../game/types';
 import { SectorEmblem } from './SectorEmblem';
@@ -289,7 +290,9 @@ export function TitleScreen({
                     <h3 className="text-base font-bold text-[#1C1F22] truncate">{def.name}</h3>
                   </div>
                 </div>
-                <p className="text-sm text-[#4E545C] leading-relaxed mb-4 flex-1">{def.roleSummary}</p>
+                <p className="text-sm text-[#4E545C] leading-relaxed mb-4 flex-1">
+                  {formatSummaryToJa(def.roleSummary)}
+                </p>
                 <div className="pt-3 border-t border-[#EEEAE0] flex items-center justify-between text-xs text-[#5A6068] tabular-nums">
                   <span>{def.roleTitle}</span>
                   <span className="font-mono font-semibold text-[#1C1F22]">{formatYen(def.basePrice)}</span>

@@ -8,6 +8,10 @@ import {
   buildStockSearchQuery,
   type StockMatchTarget,
 } from './src/game/newsAnalyzer.ts';
+import {
+  translateExchangeToJa,
+  translateIndustryToJa,
+} from './src/game/marketTermsJa.ts';
 import type {
   GroundedSource,
   LivePriceQuote,
@@ -580,7 +584,8 @@ async function startServer() {
     const currency = (meta?.currency ?? 'USD').toUpperCase();
     const quoteType = (searchQuote?.quoteType ?? meta?.instrumentType ?? 'EQUITY').toUpperCase();
     const exchangeName = meta?.exchangeName ?? meta?.fullExchangeName ?? '';
-    const exchangeLabel = searchQuote?.exchDisp ?? meta?.fullExchangeName ?? exchangeName;
+    const rawExchangeLabel = searchQuote?.exchDisp ?? meta?.fullExchangeName ?? exchangeName;
+    const exchangeLabel = translateExchangeToJa(rawExchangeLabel);
 
     const fallbackName =
       meta?.longName ||
@@ -621,7 +626,7 @@ async function startServer() {
 
     const summaryParts = [exchangeLabel || marketLabel];
     if (searchQuote?.industry) {
-      summaryParts.push(searchQuote.industry);
+      summaryParts.push(translateIndustryToJa(searchQuote.industry));
     }
 
     const result: StockLookupResult = {
