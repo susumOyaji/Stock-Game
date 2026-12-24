@@ -3,6 +3,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { GoogleGenAI } from '@google/genai';
 import {
   analyzeHeadlineToEvent,
   buildStockSearchQuery,
@@ -647,6 +648,712 @@ async function startServer() {
 
     lookupCache.set(normalized.symbol, { timestamp: Date.now(), data: result });
     res.json(result);
+  });
+
+  type DiscoverMarket = 'all' | 'jp' | 'us';
+  type DiscoverStyle = 'growth' | 'dividend' | 'value' | 'momentum';
+
+  interface DiscoveredStockItem {
+    ticker: string;
+    name: string;
+    marketLabel: '日本株' | '米国株' | '米国ETF';
+    sector: SectorId;
+    risk: 'low' | 'mid' | 'high';
+    reason: string;
+  }
+
+  const VALID_SECTORS: ReadonlySet<string> = new Set([
+    'tech',
+    'finance',
+    'infra',
+    'food',
+    'energy',
+    'bio',
+  ]);
+  const VALID_RISKS: ReadonlySet<string> = new Set(['low', 'mid', 'high']);
+  const VALID_MARKETS: ReadonlySet<string> = new Set(['日本株', '米国株', '米国ETF']);
+
+  const MARKET_LABEL_PROMPT: Record<DiscoverMarket, string> = {
+    all: '日本株・米国株・米国ETFをバランスよく',
+    jp: '東証上場の日本株のみ',
+    us: '米国株・米国ETFのみ',
+  };
+
+  const STYLE_PROMPT: Record<DiscoverStyle, string> = {
+    growth: '成長性・AI・業績拡大が期待される',
+    dividend: '高配当・株主還元・増配実績が魅力的な',
+    value: '割安感があり財務基盤が安定している',
+    momentum: '直近の好決算・材料・テーマ性で注目されている',
+  };
+
+  function extractJsonArrayFromText(rawText: string): unknown[] | null {
+    const trimmed = rawText.trim();
+    if (!trimmed) return null;
+
+    const candidates: string[] = [trimmed];
+    const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenceMatch?.[1]) {
+      candidates.unshift(fenceMatch[1].trim());
+    }
+    const startIdx = trimmed.indexOf('[');
+    const endIdx = trimmed.lastIndexOf(']');
+    if (startIdx !== -1 && endIdx > startIdx) {
+      candidates.push(trimmed.slice(startIdx, endIdx + 1));
+    }
+
+    for (const candidate of candidates) {
+      try {
+        const parsed = JSON.parse(candidate) as unknown;
+        if (Array.isArray(parsed)) return parsed;
+        if (
+          parsed &&
+          typeof parsed === 'object' &&
+          'items' in parsed &&
+          Array.isArray((parsed as { items?: unknown }).items)
+        ) {
+          return (parsed as { items: unknown[] }).items;
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+    return null;
+  }
+
+  let sharedGeminiClient: GoogleGenAI | null = null;
+  function getGeminiClient(): GoogleGenAI | null {
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!apiKey) return null;
+    if (!sharedGeminiClient) {
+      sharedGeminiClient = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+    }
+    return sharedGeminiClient;
+  }
+
+  const JP_THEME_TO_US_QUERY: Array<[RegExp, string]> = [
+    [/半導体|ウエハ|露光|メモリ|chip/i, 'semiconductor'],
+    [/ai|人工知能|生成ai|gpu/i, 'artificial intelligence'],
+    [/データセンター|クラウド|サーバー/i, 'data center cloud'],
+    [/防衛|宇宙|航空|ドローン/i, 'defense aerospace'],
+    [/高配当|配当|インカム/i, 'high dividend ETF'],
+    [/インバウンド|観光|旅行|ホテル|航空/i, 'travel hotel airline'],
+    [/銀行|金融|保険|金利/i, 'bank financial'],
+    [/製薬|医療|バイオ|ヘルスケア/i, 'biotech pharma'],
+    [/エネルギー|電力|原子力|原油|商社/i, 'energy power'],
+    [/金|ゴールド|鉱山|資源/i, 'gold mining'],
+    [/自動車|ev|自動運転/i, 'electric vehicle auto'],
+    [/食品|飲料|小売|消費/i, 'consumer staples'],
+    [/ゲーム|エンタメ|メディア/i, 'video game entertainment'],
+    [/不動産|reit|リート/i, 'REIT real estate'],
+    [/ロボット|自動化|fa/i, 'robotics automation'],
+    [/サイバー|セキュリティ/i, 'cybersecurity'],
+  ];
+
+  const JP_ETF_SKIP_RE =
+    /日経レバ|ダブルインバース|ブル2倍|ベア|連動型上場投信|上場投信|ETF|ETN|レバレッジ|インバース|REIT|リート/i;
+
+  function translateThemeToUsQuery(theme: string): string {
+    for (const [re, query] of JP_THEME_TO_US_QUERY) {
+      if (re.test(theme)) return query;
+    }
+    if (/^[A-Za-z0-9\s.\-]+$/.test(theme)) return theme;
+    return 'growth stocks';
+  }
+
+  async function discoverJapanStocksLive(
+    style: DiscoverStyle,
+    theme: string,
+    excludeSet: Set<string>,
+    limit: number
+  ): Promise<{ items: DiscoveredStockItem[]; sources: GroundedSource[] }> {
+    const items: DiscoveredStockItem[] = [];
+    const sources: GroundedSource[] = [];
+    const seen = new Set<string>();
+    const wantsEtf = /etf|リート|reit|投信/i.test(theme);
+
+    if (theme) {
+      const [rss1, rss2] = await Promise.all([
+        fetchRssFeed(
+          `https://news.google.com/rss/search?q=${encodeURIComponent(`${theme} 株価・株式情報 Yahoo!ファイナンス`)}&hl=ja&gl=JP&ceid=JP:ja`,
+          'Yahoo!ファイナンス',
+          5500
+        ),
+        fetchRssFeed(
+          `https://news.google.com/rss/search?q=${encodeURIComponent(`${theme} 関連株 銘柄 注目`)}&hl=ja&gl=JP&ceid=JP:ja`,
+          'Googleニュース',
+          5500
+        ),
+      ]);
+      const allNews = [...rss1, ...rss2];
+      const codeToNews = new Map<string, RawRssItem>();
+      for (const article of allNews) {
+        const matches = [...article.title.matchAll(/【([0-9]{4}|[0-9]{3}[A-Z])】/g)];
+        for (const m of matches) {
+          const code = m[1].toUpperCase();
+          if (excludeSet.has(code) || codeToNews.has(code)) continue;
+          codeToNews.set(code, article);
+        }
+      }
+
+      const candidateCodes = Array.from(codeToNews.keys()).slice(0, 10);
+      const enriched = await Promise.all(
+        candidateCodes.map(async (code) => {
+          const sym = `${code}.T`;
+          const [jpTitle, quote] = await Promise.all([
+            fetchJapaneseStockTitle(sym),
+            fetchYahooChartQuote(sym),
+          ]);
+          return { code, jpTitle, quote, article: codeToNews.get(code) };
+        })
+      );
+
+      for (const row of enriched) {
+        if (items.length >= limit) break;
+        if (!row.jpTitle || seen.has(row.code)) continue;
+        if (!wantsEtf && JP_ETF_SKIP_RE.test(row.jpTitle)) continue;
+        seen.add(row.code);
+
+        const chgText =
+          typeof row.quote?.changePct === 'number'
+            ? `前日比 ${row.quote.changePct >= 0 ? '+' : ''}${(row.quote.changePct * 100).toFixed(2)}%`
+            : '';
+        const headline = (row.article?.title ?? '')
+          .replace(/【[^】]+】.*$/, '')
+          .replace(/：株価・株式情報.*$/, '')
+          .trim()
+          .slice(0, 56);
+        const reasonParts = [
+          `「${theme}」関連の注目ニュースで浮上`,
+          chgText,
+          headline && !headline.includes(row.jpTitle) ? `（${headline}）` : '',
+        ].filter(Boolean);
+
+        const absChg = Math.abs(row.quote?.changePct ?? 0);
+        const risk: 'low' | 'mid' | 'high' =
+          absChg >= 0.04 ? 'high' : style === 'dividend' || style === 'value' ? 'low' : 'mid';
+
+        items.push({
+          ticker: row.code,
+          name: row.jpTitle.slice(0, 40),
+          marketLabel: '日本株',
+          sector: mapYahooSectorToGameSector('', theme, 'EQUITY', row.jpTitle),
+          risk,
+          reason: reasonParts.join(' · ').slice(0, 150),
+        });
+        if (row.article?.link) {
+          sources.push({
+            url: row.article.link,
+            title: `${row.jpTitle}（${row.article.sourceName}）`.slice(0, 70),
+          });
+        }
+      }
+    }
+
+    if (items.length < limit) {
+      const rankingMeta: Record<DiscoverStyle, { url: string; label: string; metricUnit: string }> = {
+        growth: {
+          url: 'https://finance.yahoo.co.jp/stocks/ranking/tradingValueHigh?market=all&term=daily',
+          label: '売買代金ランキング上位',
+          metricUnit: '売買代金上位・主力の注目株',
+        },
+        dividend: {
+          url: 'https://finance.yahoo.co.jp/stocks/ranking/dividendYield?market=all',
+          label: '予想配当利回りランキング上位',
+          metricUnit: '高配当利回りランキング掲載',
+        },
+        value: {
+          url: 'https://finance.yahoo.co.jp/stocks/ranking/lowPer?market=all',
+          label: '低PERランキング上位',
+          metricUnit: '割安指標（低PER）ランキング掲載',
+        },
+        momentum: {
+          url: 'https://finance.yahoo.co.jp/stocks/ranking/up?market=all&term=daily',
+          label: '値上がり率ランキング上位',
+          metricUnit: '値上がり率ランキング掲載',
+        },
+      };
+
+      const target = rankingMeta[style];
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5500);
+      try {
+        const res = await fetch(target.url, {
+          signal: controller.signal,
+          headers: { ...YAHOO_HEADERS, Accept: 'text/html' },
+        });
+        if (res.ok) {
+          const html = await res.text();
+          const rows = [...html.matchAll(/<tr[\s\S]*?<\/tr>/g)].map((m) => m[0]);
+          let addedFromRanking = 0;
+
+          for (const rowHtml of rows) {
+            if (items.length >= limit) break;
+            const codeMatch = rowHtml.match(/quote\/([0-9]{4}|[0-9]{3}[A-Z])\.T/);
+            if (!codeMatch?.[1]) continue;
+            const code = codeMatch[1].toUpperCase();
+            if (seen.has(code) || excludeSet.has(code)) continue;
+
+            const plain = decodeXmlEntities(rowHtml);
+            const nameMatch = plain.match(/^\d+\s+(.+?)\s+(?:[0-9]{4}|[0-9]{3}[A-Z])\s+(東証[A-Z]+)/);
+            const rawName = (nameMatch?.[1] ?? '')
+              .replace(/[（(]株[）)]/g, '')
+              .replace(/投資法人/g, '')
+              .trim();
+            const board = nameMatch?.[2] ?? '東証';
+            if (!rawName || rawName.length < 2) continue;
+            if (!wantsEtf && JP_ETF_SKIP_RE.test(rawName)) continue;
+
+            const pctMatch = plain.match(/([+-]?\d+(?:\.\d+)?)\s*%/);
+            const perMatch = plain.match(/(?:\(連\)|\(単\)|（連）|（単）)\s*(\d+(?:\.\d+)?)\s*$/);
+            const priceMatch = plain.match(/掲示板\s+([\d,]+(?:\.\d+)?)/);
+
+            let detail = target.metricUnit;
+            if (style === 'dividend' && pctMatch) {
+              const yieldVal = pctMatch[1].replace(/^\+/, '');
+              detail = `${board} · 予想配当利回り ${yieldVal}%（Yahoo!ファイナンスランキング上位）`;
+            } else if (style === 'momentum' && pctMatch) {
+              detail = `${board} · 前日比 ${pctMatch[1]}% の急上昇（値上がり率上位）`;
+            } else if (style === 'value' && perMatch) {
+              detail = `${board} · 予想PER ${perMatch[1]}倍 の割安圏（低PER上位）`;
+            } else if (style === 'growth' && pctMatch) {
+              detail = `${board} · 前日比 ${pctMatch[1]}% · 市場の売買代金トップ級で注目集中`;
+            }
+            if (priceMatch?.[1]) {
+              detail = `${detail}（直近値 ${priceMatch[1]}円）`;
+            }
+
+            seen.add(code);
+            addedFromRanking++;
+            items.push({
+              ticker: code,
+              name: rawName.slice(0, 40),
+              marketLabel: '日本株',
+              sector: mapYahooSectorToGameSector('', '', 'EQUITY', rawName),
+              risk: style === 'momentum' ? 'high' : style === 'dividend' || style === 'value' ? 'low' : 'mid',
+              reason: detail.slice(0, 150),
+            });
+          }
+
+          if (addedFromRanking > 0) {
+            sources.push({
+              url: target.url,
+              title: `Yahoo!ファイナンス ${target.label}`,
+            });
+          }
+        }
+      } catch {
+        // ignore and let caller inspect collected items
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    return { items, sources };
+  }
+
+  async function discoverUsStocksLive(
+    style: DiscoverStyle,
+    theme: string,
+    excludeSet: Set<string>,
+    limit: number
+  ): Promise<{ items: DiscoveredStockItem[]; sources: GroundedSource[] }> {
+    const items: DiscoveredStockItem[] = [];
+    const sources: GroundedSource[] = [];
+    const seen = new Set<string>();
+
+    if (theme) {
+      const usQuery = translateThemeToUsQuery(theme);
+      const searchData = await fetchJsonWithTimeout<{
+        quotes?: Array<{
+          symbol?: string;
+          shortname?: string;
+          longname?: string;
+          quoteType?: string;
+          sector?: string;
+          industry?: string;
+          exchDisp?: string;
+        }>;
+      }>(
+        `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(usQuery)}&quotesCount=10&newsCount=0`,
+        5000
+      );
+      const candidates = (searchData?.quotes ?? [])
+        .filter((q) => {
+          const sym = (q.symbol ?? '').trim().toUpperCase();
+          if (!/^[A-Z][A-Z0-9.\-]{0,5}$/.test(sym)) return false;
+          if (seen.has(sym) || excludeSet.has(sym)) return false;
+          return q.quoteType === 'EQUITY' || q.quoteType === 'ETF';
+        })
+        .slice(0, limit + 2);
+
+      const enriched = await Promise.all(
+        candidates.map(async (c) => ({
+          meta: c,
+          quote: await fetchYahooChartQuote(c.symbol ?? ''),
+        }))
+      );
+
+      for (const row of enriched) {
+        if (items.length >= limit) break;
+        const sym = (row.meta.symbol ?? '').trim().toUpperCase();
+        if (!sym || seen.has(sym)) continue;
+        seen.add(sym);
+
+        const isEtf = row.meta.quoteType === 'ETF';
+        const displayName = (row.meta.longname || row.meta.shortname || sym).trim().slice(0, 40);
+        const chgPct = row.quote?.changePct;
+        const chgStr =
+          typeof chgPct === 'number'
+            ? `前日比 ${chgPct >= 0 ? '+' : ''}${(chgPct * 100).toFixed(2)}%`
+            : '';
+        const priceStr = row.quote?.nativePrice ? `現在値 $${row.quote.nativePrice.toFixed(2)}` : '';
+        const industryJa = row.meta.industry ? translateIndustryToJa(row.meta.industry) : '';
+
+        items.push({
+          ticker: sym,
+          name: displayName,
+          marketLabel: isEtf ? '米国ETF' : '米国株',
+          sector: mapYahooSectorToGameSector(
+            row.meta.sector ?? '',
+            row.meta.industry ?? '',
+            row.meta.quoteType ?? 'EQUITY',
+            displayName
+          ),
+          risk: Math.abs(chgPct ?? 0) >= 0.04 ? 'high' : isEtf ? 'low' : 'mid',
+          reason: [`「${theme}」検索ヒット`, industryJa, priceStr, chgStr]
+            .filter(Boolean)
+            .join(' · ')
+            .slice(0, 150),
+        });
+        sources.push({
+          url: `https://finance.yahoo.com/quote/${encodeURIComponent(sym)}`,
+          title: `Yahoo Finance: ${sym}`.slice(0, 70),
+        });
+      }
+    }
+
+    if (items.length < limit) {
+      const screenerMap: Record<DiscoverStyle, { scrId: string; label: string }> = {
+        growth: { scrId: 'growth_technology_stocks', label: '成長テクノロジー株スクリーナー' },
+        dividend: { scrId: 'most_actives', label: '売買活発・配当銘柄スクリーナー' },
+        value: { scrId: 'undervalued_large_caps', label: '割安大型株スクリーナー' },
+        momentum: { scrId: 'day_gainers', label: '値上がり率上位スクリーナー' },
+      };
+      const target = screenerMap[style];
+      const data = await fetchJsonWithTimeout<{
+        finance?: {
+          result?: Array<{
+            quotes?: Array<{
+              symbol?: string;
+              shortName?: string;
+              longName?: string;
+              regularMarketPrice?: number;
+              regularMarketChangePercent?: number;
+              trailingAnnualDividendYield?: number;
+              forwardPE?: number;
+              quoteType?: string;
+            }>;
+          }>;
+        };
+      }>(
+        `https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?scrIds=${target.scrId}&count=18`,
+        5500
+      );
+
+      let quotes = (data?.finance?.result?.[0]?.quotes ?? []).filter((q) => {
+        const sym = (q.symbol ?? '').trim().toUpperCase();
+        return /^[A-Z][A-Z0-9.\-]{0,5}$/.test(sym) && !seen.has(sym) && !excludeSet.has(sym);
+      });
+      if (style === 'dividend') {
+        const withDiv = quotes.filter((q) => (q.trailingAnnualDividendYield ?? 0) > 0.01);
+        if (withDiv.length > 0) {
+          quotes = withDiv.sort(
+            (a, b) => (b.trailingAnnualDividendYield ?? 0) - (a.trailingAnnualDividendYield ?? 0)
+          );
+        }
+      }
+
+      let added = 0;
+      for (const q of quotes) {
+        if (items.length >= limit) break;
+        const sym = (q.symbol ?? '').trim().toUpperCase();
+        if (!sym || seen.has(sym)) continue;
+        seen.add(sym);
+        added++;
+
+        const displayName = (q.longName || q.shortName || sym).trim().slice(0, 40);
+        const parts: string[] = [];
+        if (typeof q.regularMarketPrice === 'number') {
+          parts.push(`現在値 $${q.regularMarketPrice.toFixed(2)}`);
+        }
+        if (typeof q.regularMarketChangePercent === 'number') {
+          parts.push(
+            `前日比 ${q.regularMarketChangePercent >= 0 ? '+' : ''}${q.regularMarketChangePercent.toFixed(2)}%`
+          );
+        }
+        if (
+          style === 'dividend' &&
+          typeof q.trailingAnnualDividendYield === 'number' &&
+          q.trailingAnnualDividendYield > 0
+        ) {
+          parts.push(`配当利回り ${(q.trailingAnnualDividendYield * 100).toFixed(2)}%`);
+        }
+        if (style === 'value' && typeof q.forwardPE === 'number' && q.forwardPE > 0) {
+          parts.push(`予想PER ${q.forwardPE.toFixed(1)}倍`);
+        }
+        parts.push(target.label);
+
+        items.push({
+          ticker: sym,
+          name: displayName,
+          marketLabel: q.quoteType === 'ETF' ? '米国ETF' : '米国株',
+          sector: mapYahooSectorToGameSector('', '', q.quoteType ?? 'EQUITY', displayName),
+          risk:
+            style === 'momentum' || Math.abs(q.regularMarketChangePercent ?? 0) >= 4
+              ? 'high'
+              : style === 'dividend' || style === 'value'
+                ? 'low'
+                : 'mid',
+          reason: parts.join(' · ').slice(0, 150),
+        });
+      }
+
+      if (added > 0) {
+        sources.push({
+          url: `https://finance.yahoo.com/research-hub/screener/${target.scrId}/`,
+          title: `Yahoo Finance: ${target.label}`,
+        });
+      }
+    }
+
+    return { items, sources };
+  }
+
+  app.post('/api/discover-stocks', async (req, res) => {
+    const rawMarket = String(req.body?.market ?? 'all').trim();
+    const market: DiscoverMarket =
+      rawMarket === 'jp' || rawMarket === 'us' ? rawMarket : 'all';
+
+    const rawStyle = String(req.body?.style ?? 'growth').trim();
+    const style: DiscoverStyle =
+      rawStyle === 'dividend' || rawStyle === 'value' || rawStyle === 'momentum'
+        ? rawStyle
+        : 'growth';
+
+    const theme = String(req.body?.theme ?? '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .trim()
+      .slice(0, 80);
+
+    const excludeTickers = Array.isArray(req.body?.excludeTickers)
+      ? req.body.excludeTickers
+          .slice(0, 30)
+          .map((t: unknown) => String(t ?? '').trim().toUpperCase().replace(/\.T$/i, ''))
+          .filter((t: string) => /^[A-Z0-9.\-]{1,12}$/.test(t))
+      : [];
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      const excludeSet = new Set<string>(excludeTickers);
+      const jpLimit = market === 'jp' ? 6 : market === 'us' ? 0 : 3;
+      const usLimit = market === 'us' ? 6 : market === 'jp' ? 0 : 3;
+
+      const [jpRes, usRes] = await Promise.all([
+        jpLimit > 0
+          ? discoverJapanStocksLive(style, theme, excludeSet, jpLimit)
+          : Promise.resolve({ items: [] as DiscoveredStockItem[], sources: [] as GroundedSource[] }),
+        usLimit > 0
+          ? discoverUsStocksLive(style, theme, excludeSet, usLimit)
+          : Promise.resolve({ items: [] as DiscoveredStockItem[], sources: [] as GroundedSource[] }),
+      ]);
+
+      const combinedItems = [...jpRes.items, ...usRes.items].slice(0, 6);
+      const sourceMap = new Map<string, GroundedSource>();
+      for (const s of [...jpRes.sources, ...usRes.sources]) {
+        const cleanUrl = sanitizeHttpUrl(s.url);
+        if (cleanUrl && !sourceMap.has(cleanUrl)) {
+          sourceMap.set(cleanUrl, { url: cleanUrl, title: s.title });
+        }
+      }
+
+      if (combinedItems.length === 0) {
+        res.status(502).json({
+          error: 'リアルタイム市場データから候補銘柄を取得できませんでした。時間をおいて再試行してください。',
+        });
+        return;
+      }
+
+      res.json({
+        items: combinedItems,
+        sources: Array.from(sourceMap.values()).slice(0, 8),
+        fetchedAt: new Date().toISOString(),
+        via: 'yahoo_live',
+      });
+      return;
+    }
+
+    const today = new Date().toISOString().slice(0, 10);
+    const excludeLine =
+      excludeTickers.length > 0
+        ? `可能であれば以下の既存登録ティッカーは避け、新しい候補を優先してください: ${excludeTickers.join(', ')}`
+        : '';
+
+    const systemInstruction = [
+      'あなたは実在する上場株式・ETFをWeb検索して候補を整理するリサーチアシスタントです。',
+      '必ずGoogle検索で直近のニュース・決算・評価を調べ、実在する銘柄のみを選んでください。',
+      '日本株の ticker は東証の4桁数字または英数字コード（例: "7203", "8035", "285A"）のみ（.Tは付けない）。',
+      '米国株・米国ETFの ticker は正確なティッカー（例: "NVDA", "MSFT", "VOO"）。',
+      '出力はJSON配列のみを返してください。前後の説明文やマークダウン装飾は不要です。',
+      '各要素のスキーマ: { "ticker": string, "name": string, "marketLabel": "日本株"|"米国株"|"米国ETF", "sector": "tech"|"finance"|"infra"|"food"|"energy"|"bio", "risk": "low"|"mid"|"high", "reason": string }',
+      'name は日本語で分かりやすい正式名または通称、reason は直近の業績・材料・強みを1〜2文（80〜130文字以内）で簡潔に日本語で記述してください。',
+    ].join('\n');
+
+    const userPrompt = [
+      `基準日: ${today}`,
+      `対象市場: ${MARKET_LABEL_PROMPT[market]}`,
+      `投資スタイル: ${STYLE_PROMPT[style]}銘柄`,
+      theme ? `希望テーマ・キーワード: ${theme}` : '希望テーマ: 特に指定なし（今の市場で注目度の高いテーマ）',
+      excludeLine,
+      '上記条件に合う実在の有力候補を5〜6銘柄ピックアップし、指定のJSON配列のみを返してください。',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction: systemInstruction,
+        input: userPrompt,
+        tools: [{ type: 'google_search' }],
+      });
+
+      const rawText = typeof interaction.output_text === 'string' ? interaction.output_text : '';
+      const rawItems = extractJsonArrayFromText(rawText);
+
+      if (!rawItems || rawItems.length === 0) {
+        console.error('[discover-stocks] Could not parse JSON array from model output:', rawText.slice(0, 400));
+        res.status(502).json({
+          error: '検索結果を整理できませんでした。キーワードを変えてもう一度お試しください。',
+        });
+        return;
+      }
+
+      const seenTickers = new Set<string>();
+      const items: DiscoveredStockItem[] = [];
+
+      for (const entry of rawItems) {
+        if (items.length >= 8) break;
+        const rec = (entry ?? {}) as Record<string, unknown>;
+        const rawTicker = String(rec.ticker ?? '')
+          .trim()
+          .toUpperCase()
+          .replace(/\.T$/i, '');
+        const rawName = String(rec.name ?? '').trim().slice(0, 40);
+        const rawReason = String(rec.reason ?? '').trim().slice(0, 160);
+
+        if (!rawTicker || !/^[A-Z0-9.\-]{1,12}$/.test(rawTicker) || !rawName) continue;
+        if (seenTickers.has(rawTicker)) continue;
+        seenTickers.add(rawTicker);
+
+        const isJpCode = /^[0-9]{4}$/.test(rawTicker) || /^[0-9]{3}[A-Z]$/.test(rawTicker);
+        const marketCandidate = String(rec.marketLabel ?? '').trim();
+        const marketLabel: '日本株' | '米国株' | '米国ETF' = VALID_MARKETS.has(marketCandidate)
+          ? (marketCandidate as '日本株' | '米国株' | '米国ETF')
+          : isJpCode
+            ? '日本株'
+            : '米国株';
+
+        const sectorCandidate = String(rec.sector ?? '').trim();
+        const sector: SectorId = VALID_SECTORS.has(sectorCandidate)
+          ? (sectorCandidate as SectorId)
+          : 'infra';
+
+        const riskCandidate = String(rec.risk ?? '').trim();
+        const risk: 'low' | 'mid' | 'high' = VALID_RISKS.has(riskCandidate)
+          ? (riskCandidate as 'low' | 'mid' | 'high')
+          : 'mid';
+
+        items.push({
+          ticker: rawTicker,
+          name: rawName,
+          marketLabel,
+          sector,
+          risk,
+          reason: rawReason || '直近の市場動向や業績面で注目されている銘柄です。',
+        });
+      }
+
+      if (items.length === 0) {
+        res.status(502).json({
+          error: '条件に合う有効な銘柄候補が見つかりませんでした。条件を変えて再試行してください。',
+        });
+        return;
+      }
+
+      const sourceMap = new Map<string, GroundedSource>();
+      const steps = Array.isArray(interaction.steps) ? interaction.steps : [];
+      for (const step of steps) {
+        if (step?.type === 'model_output' && Array.isArray(step.content)) {
+          for (const block of step.content) {
+            if (block?.type === 'text' && Array.isArray(block.annotations)) {
+              for (const ann of block.annotations) {
+                if (
+                  ann?.type === 'url_citation' &&
+                  typeof ann.url === 'string' &&
+                  /^https?:\/\//i.test(ann.url)
+                ) {
+                  if (!sourceMap.has(ann.url)) {
+                    let title = typeof ann.title === 'string' ? ann.title.trim() : '';
+                    if (!title) {
+                      try {
+                        title = new URL(ann.url).hostname;
+                      } catch {
+                        title = ann.url;
+                      }
+                    }
+                    sourceMap.set(ann.url, { url: ann.url, title: title.slice(0, 80) });
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      res.json({
+        items,
+        sources: Array.from(sourceMap.values()).slice(0, 10),
+        fetchedAt: new Date().toISOString(),
+        via: 'gemini_search',
+      });
+    } catch (err: unknown) {
+      const status =
+        err && typeof err === 'object' && 'status' in err
+          ? Number((err as { status?: unknown }).status)
+          : 0;
+      const message = err instanceof Error ? err.message : String(err);
+      console.error('[discover-stocks] Gemini API error:', status, message);
+
+      if (status === 429) {
+        res.status(429).json({
+          error: '検索リクエストが集中しています。少し時間をおいて再試行してください。',
+        });
+        return;
+      }
+      if (status === 401 || status === 403 || status === 400) {
+        res.status(502).json({
+          error: '検索APIの設定エラーが発生しました。Settings > Secrets の API キー設定をご確認ください。',
+        });
+        return;
+      }
+      res.status(502).json({
+        error: '有力株の検索に失敗しました。時間をおいてもう一度お試しください。',
+      });
+    }
   });
 
   app.post('/api/market-news', async (req, res) => {

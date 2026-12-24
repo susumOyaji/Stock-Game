@@ -1,9 +1,20 @@
 import { useState } from 'react';
-import { Check, Loader2, PenLine, Plus, RotateCcw, Search, Trash2, X } from 'lucide-react';
+import {
+  Check,
+  ExternalLink,
+  Loader2,
+  PenLine,
+  Plus,
+  RotateCcw,
+  Search,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { INVESTOR_PRESETS, STOCK_CATALOG } from '../game/data';
 import { formatYen } from '../game/engine';
 import { formatSummaryToJa } from '../game/marketTermsJa';
-import { SectorId, StockDefinition } from '../game/types';
+import { GroundedSource, SectorId, StockDefinition } from '../game/types';
 import { SectorEmblem } from './SectorEmblem';
 
 interface RosterModalProps {
@@ -32,6 +43,44 @@ const SECTOR_OPTIONS: Array<{ id: SectorId; label: string; color: string; roleTi
 const MARKET_OPTIONS = ['日本株', '米国株', '米国ETF', '投資信託', 'コモディティ', 'カスタム'] as const;
 
 type RiskProfile = 'low' | 'mid' | 'high';
+type DiscoverMarket = 'all' | 'jp' | 'us';
+type DiscoverStyle = 'growth' | 'dividend' | 'value' | 'momentum';
+
+interface DiscoveredStockItem {
+  ticker: string;
+  name: string;
+  marketLabel: '日本株' | '米国株' | '米国ETF';
+  sector: SectorId;
+  risk: RiskProfile;
+  reason: string;
+}
+
+const DISCOVER_MARKETS: Array<{ id: DiscoverMarket; label: string }> = [
+  { id: 'all', label: 'すべて' },
+  { id: 'jp', label: '日本株' },
+  { id: 'us', label: '米国株・ETF' },
+];
+
+const DISCOVER_STYLES: Array<{ id: DiscoverStyle; label: string }> = [
+  { id: 'growth', label: '成長・AI' },
+  { id: 'dividend', label: '高配当' },
+  { id: 'value', label: '割安・安定' },
+  { id: 'momentum', label: '好決算・話題' },
+];
+
+const THEME_SUGGESTIONS = ['半導体', '防衛・インフラ', 'インバウンド', 'データセンター', '高配当大型'];
+
+const RISK_LABEL_JA: Record<RiskProfile, string> = {
+  low: '安定',
+  mid: '標準',
+  high: '高変動',
+};
+
+const RISK_BADGE_CLASS: Record<RiskProfile, string> = {
+  low: 'bg-[#185B43]/10 text-[#185B43]',
+  mid: 'bg-[#254E70]/10 text-[#254E70]',
+  high: 'bg-[#B84432]/10 text-[#B84432]',
+};
 
 function inferRiskProfile(volatility: number): RiskProfile {
   if (volatility <= 0.075) return 'low';
@@ -53,7 +102,7 @@ export function RosterModal({
   onClose,
 }: RosterModalProps) {
   const [draftIds, setDraftIds] = useState<string[]>(selectedIds);
-  const [tab, setTab] = useState<'catalog' | 'custom'>('catalog');
+  const [tab, setTab] = useState<'catalog' | 'custom' | 'discover'>('catalog');
   const [marketFilter, setMarketFilter] = useState<string>('all');
   const [editingStock, setEditingStock] = useState<StockDefinition | null>(null);
 
@@ -68,6 +117,19 @@ export function RosterModal({
   const [lookupLoading, setLookupLoading] = useState(false);
   const [lookupMessage, setLookupMessage] = useState<string | null>(null);
   const [lookupError, setLookupError] = useState<string | null>(null);
+
+  const [discoverMarket, setDiscoverMarket] = useState<DiscoverMarket>('jp');
+  const [discoverStyle, setDiscoverStyle] = useState<DiscoverStyle>('growth');
+  const [discoverTheme, setDiscoverTheme] = useState('');
+  const [discoverLoading, setDiscoverLoading] = useState(false);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const [discoverNotice, setDiscoverNotice] = useState<string | null>(null);
+  const [discoverItems, setDiscoverItems] = useState<DiscoveredStockItem[]>([]);
+  const [discoverSources, setDiscoverSources] = useState<GroundedSource[]>([]);
+  const [discoverFetchedAt, setDiscoverFetchedAt] = useState<string | null>(null);
+  const [discoverVia, setDiscoverVia] = useState<'gemini_search' | 'yahoo_live' | null>(null);
+  const [addingTicker, setAddingTicker] = useState<string | null>(null);
+  const [manualFallbackItem, setManualFallbackItem] = useState<DiscoveredStockItem | null>(null);
 
   const effectiveCatalog = STOCK_CATALOG.filter(
     (item) => !hiddenCatalogIds.includes(item.id)
@@ -309,6 +371,170 @@ export function RosterModal({
     setTab('catalog');
   };
 
+  const openPrefilledCustom = (item: DiscoveredStockItem) => {
+    resetFormFields();
+    setTicker(item.ticker);
+    setName(item.name);
+    setMarketLabel(item.marketLabel);
+    setSector(item.sector);
+    setRisk(item.risk);
+    setSummaryInput(item.reason.slice(0, 100));
+    setLookupError('自動株価取得ができなかったため、参考株価をご確認のうえ追加してください。');
+    setManualFallbackItem(null);
+    setTab('custom');
+  };
+
+  const handleDiscoverStocks = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (discoverLoading) return;
+
+    setDiscoverLoading(true);
+    setDiscoverError(null);
+    setDiscoverNotice(null);
+    setManualFallbackItem(null);
+
+    try {
+      const excludeTickers = allTargets
+        .map((s) => normalizeTickerKey(s.ticker))
+        .filter((t) => Boolean(t) && t !== 'MYSTK')
+        .slice(0, 30);
+
+      const res = await fetch('/api/discover-stocks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          market: discoverMarket,
+          style: discoverStyle,
+          theme: discoverTheme.trim(),
+          excludeTickers,
+        }),
+      });
+      const data = (await res.json()) as {
+        items?: DiscoveredStockItem[];
+        sources?: GroundedSource[];
+        fetchedAt?: string;
+        via?: 'gemini_search' | 'yahoo_live';
+        error?: string;
+      };
+
+      if (!res.ok || !Array.isArray(data.items) || data.items.length === 0) {
+        setDiscoverError(data.error ?? '有力株の検索に失敗しました。条件を変えて再試行してください。');
+        return;
+      }
+
+      setDiscoverItems(data.items);
+      setDiscoverSources(Array.isArray(data.sources) ? data.sources : []);
+      setDiscoverFetchedAt(data.fetchedAt ?? null);
+      setDiscoverVia(data.via ?? null);
+    } catch {
+      setDiscoverError('検索サーバーへの接続に失敗しました。通信環境をご確認のうえ再試行してください。');
+    } finally {
+      setDiscoverLoading(false);
+    }
+  };
+
+  const handleAddDiscoveredStock = async (item: DiscoveredStockItem) => {
+    if (addingTicker) return;
+    setDiscoverError(null);
+    setDiscoverNotice(null);
+    setManualFallbackItem(null);
+
+    const existing = findDuplicateStock(item.ticker, item.name);
+    if (existing) {
+      if (!draftIds.includes(existing.id)) {
+        setDraftIds((prev) => [...prev, existing.id]);
+      }
+      setDiscoverNotice(`「${existing.name}（${existing.ticker}）」はすでに登録済みのため選択枠に反映しました。`);
+      return;
+    }
+
+    setAddingTicker(item.ticker);
+    try {
+      const res = await fetch('/api/lookup-stock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: item.ticker }),
+      });
+      const data = (await res.json()) as {
+        symbol?: string;
+        ticker?: string;
+        name?: string;
+        marketLabel?: string;
+        sector?: SectorId;
+        priceJpy?: number;
+        nativePrice?: number;
+        currency?: string;
+        usdJpyRate?: number;
+        risk?: RiskProfile;
+        summary?: string;
+        error?: string;
+      };
+
+      if (!res.ok || !data.name || !data.priceJpy) {
+        setDiscoverError(
+          `「${item.name}（${item.ticker}）」の実値取得に失敗しました。手入力で追加することもできます。`
+        );
+        setManualFallbackItem(item);
+        return;
+      }
+
+      const resolvedTicker = (data.ticker ?? item.ticker).trim().toUpperCase();
+      const resolvedName = data.name.trim();
+      const resolvedDup = findDuplicateStock(resolvedTicker, resolvedName);
+      if (resolvedDup) {
+        if (!draftIds.includes(resolvedDup.id)) {
+          setDraftIds((prev) => [...prev, resolvedDup.id]);
+        }
+        setDiscoverNotice(
+          `「${resolvedDup.name}（${resolvedDup.ticker}）」はすでに登録済みのため二重登録せず選択枠に反映しました。`
+        );
+        return;
+      }
+
+      const resolvedSector: SectorId = data.sector ?? item.sector;
+      const resolvedRisk: RiskProfile = data.risk ?? item.risk;
+      const sectorMeta = SECTOR_OPTIONS.find((s) => s.id === resolvedSector) ?? SECTOR_OPTIONS[0];
+      const volatility = resolvedRisk === 'low' ? 0.06 : resolvedRisk === 'high' ? 0.17 : 0.1;
+      const starAttack = resolvedRisk === 'low' ? 2 : resolvedRisk === 'high' ? 5 : 3;
+      const starDefense = resolvedRisk === 'low' ? 5 : resolvedRisk === 'high' ? 2 : 3;
+      const summaryText = item.reason.trim().slice(0, 100) || (data.summary ? formatSummaryToJa(data.summary) : '');
+
+      const newStock: StockDefinition = {
+        id: `custom_${Date.now()}_${resolvedTicker.replace(/[^A-Z0-9]/g, '')}`,
+        name: resolvedName,
+        ticker: resolvedTicker,
+        marketLabel: data.marketLabel ?? item.marketLabel,
+        sector: resolvedSector,
+        sectorLabel: sectorMeta.label,
+        roleTitle: sectorMeta.roleTitle,
+        roleSummary: summaryText || `注目銘柄（${sectorMeta.label}）`,
+        basePrice: data.priceJpy,
+        volatility,
+        trendBias: resolvedRisk === 'high' ? 0.022 : resolvedRisk === 'mid' ? 0.015 : 0.01,
+        accentHex: sectorMeta.color,
+        starAttack,
+        starDefense,
+        isCustom: true,
+      };
+
+      onAddCustom(newStock);
+      setDraftIds((prev) => (prev.includes(newStock.id) ? prev : [...prev, newStock.id]));
+
+      const fxNote =
+        data.currency === 'USD' && typeof data.nativePrice === 'number' && data.usdJpyRate
+          ? `（$${data.nativePrice.toLocaleString('en-US')} × 約${data.usdJpyRate}円）`
+          : '';
+      setDiscoverNotice(
+        `「${newStock.name}（${newStock.ticker}）」を ${formatYen(newStock.basePrice)}${fxNote} で追加し、選択枠に入れました。`
+      );
+    } catch {
+      setDiscoverError(`「${item.name}」の株価取得中に通信エラーが発生しました。`);
+      setManualFallbackItem(item);
+    } finally {
+      setAddingTicker(null);
+    }
+  };
+
   const canSave = draftIds.length >= 1;
 
   return (
@@ -356,7 +582,7 @@ export function RosterModal({
               <button
                 type="button"
                 onClick={() => {
-                  if (tab === 'catalog') {
+                  if (tab === 'catalog' || tab === 'discover') {
                     resetFormFields();
                   }
                   setTab('custom');
@@ -367,6 +593,19 @@ export function RosterModal({
               >
                 {editingStock ? <PenLine className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
                 {editingStock ? '銘柄を編集中' : '自分の銘柄を追加'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  resetFormFields();
+                  setTab('discover');
+                }}
+                className={`px-3.5 py-1.5 text-xs font-bold rounded-md transition-colors whitespace-nowrap inline-flex items-center gap-1 ${
+                  tab === 'discover' ? 'bg-white text-[#185B43] shadow-sm' : 'text-[#5A6068] hover:text-[#1C1F22]'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                有力株を検索
               </button>
             </div>
             <div className="flex items-center gap-3">
@@ -532,6 +771,259 @@ export function RosterModal({
                   );
                 })}
               </div>
+            </div>
+          ) : tab === 'discover' ? (
+            <div className="space-y-4">
+              <form
+                onSubmit={handleDiscoverStocks}
+                className="p-4 rounded-xl border border-[#E2DCD0] bg-[#FAF8F3] space-y-3"
+              >
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <span className="text-[11px] font-bold text-[#5A6068] block mb-1.5">対象市場</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {DISCOVER_MARKETS.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setDiscoverMarket(m.id)}
+                          className={`px-3 py-1.5 text-xs rounded-md transition-colors whitespace-nowrap ${
+                            discoverMarket === m.id
+                              ? 'bg-[#1C1F22] text-white font-bold'
+                              : 'bg-white border border-[#D8D1C3] text-[#1C1F22] hover:border-[#185B43]'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <span className="text-[11px] font-bold text-[#5A6068] block mb-1.5">注目スタイル</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {DISCOVER_STYLES.map((s) => (
+                        <button
+                          key={s.id}
+                          type="button"
+                          onClick={() => setDiscoverStyle(s.id)}
+                          className={`px-3 py-1.5 text-xs rounded-md transition-colors whitespace-nowrap ${
+                            discoverStyle === s.id
+                              ? 'bg-[#185B43] text-white font-bold'
+                              : 'bg-white border border-[#D8D1C3] text-[#1C1F22] hover:border-[#185B43]'
+                          }`}
+                        >
+                          {s.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block">
+                    <span className="text-[11px] font-bold text-[#5A6068] block mb-1">
+                      テーマ・キーワード（任意）
+                    </span>
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                      <input
+                        type="text"
+                        value={discoverTheme}
+                        onChange={(e) => setDiscoverTheme(e.target.value)}
+                        placeholder="例：半導体、防衛、インバウンド、データセンター"
+                        maxLength={80}
+                        className="flex-1 min-w-0 px-3 py-2 text-sm bg-white border border-[#D4CEC0] rounded-lg focus:outline-none focus:border-[#185B43]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={discoverLoading}
+                        className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-[#185B43] hover:bg-[#124835] disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                      >
+                        {discoverLoading ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Search className="w-3.5 h-3.5" />
+                        )}
+                        {discoverLoading ? 'Web検索中...' : '有力株を検索'}
+                      </button>
+                    </div>
+                  </label>
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <span className="text-[11px] text-[#5A6068]">よく探されるテーマ：</span>
+                    {THEME_SUGGESTIONS.map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => setDiscoverTheme(t)}
+                        className="text-[11px] text-[#254E70] hover:underline whitespace-nowrap"
+                      >
+                        {t}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <p className="text-[11px] text-[#5A6068]">
+                  ※ Web検索の直近情報から候補を抽出します。実際の投資助言ではなく、追加時にYahoo!ファイナンスの現在値を取得します。
+                </p>
+              </form>
+
+              {discoverNotice && (
+                <p
+                  role="status"
+                  className="px-3.5 py-2.5 rounded-lg border border-[#185B43]/30 bg-[#185B43]/[0.06] text-xs font-medium text-[#185B43]"
+                >
+                  {discoverNotice}
+                </p>
+              )}
+
+              {discoverError && (
+                <div
+                  role="alert"
+                  className="px-3.5 py-2.5 rounded-lg border border-[#B84432]/30 bg-[#B84432]/[0.06] text-xs font-medium text-[#B84432] flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span>{discoverError}</span>
+                  {manualFallbackItem && (
+                    <button
+                      type="button"
+                      onClick={() => openPrefilledCustom(manualFallbackItem)}
+                      className="text-[11px] font-bold text-[#254E70] underline whitespace-nowrap"
+                    >
+                      手入力フォームで開く
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {discoverLoading && discoverItems.length === 0 ? (
+                <div className="py-12 text-center text-xs text-[#5A6068] space-y-2">
+                  <Loader2 className="w-6 h-6 animate-spin mx-auto text-[#185B43]" />
+                  <p>最新の市場ニュース・決算情報から有力候補を探しています…</p>
+                </div>
+              ) : discoverItems.length === 0 ? (
+                <div className="py-10 text-center text-xs text-[#5A6068] border border-dashed border-[#D8D1C3] rounded-xl bg-white">
+                  市場と注目スタイルを選んで「有力株を検索」を押すと、Web検索から候補銘柄を一覧表示します。
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#5A6068]">
+                    <span>
+                      検索結果 {discoverItems.length} 銘柄
+                      {discoverVia === 'gemini_search'
+                        ? ' · Web検索（Gemini + Google検索）'
+                        : discoverVia === 'yahoo_live'
+                          ? ' · Yahoo!ファイナンス / ニュース検索'
+                          : ''}
+                    </span>
+                    {discoverFetchedAt && (
+                      <span className="font-mono tabular-nums">
+                        取得 {new Date(discoverFetchedAt).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {discoverItems.map((item) => {
+                      const existing = findDuplicateStock(item.ticker, item.name);
+                      const isApplied = existing ? selectedIds.includes(existing.id) : false;
+                      const isAdding = addingTicker === item.ticker;
+                      const sectorMeta =
+                        SECTOR_OPTIONS.find((s) => s.id === item.sector) ?? SECTOR_OPTIONS[0];
+                      return (
+                        <div
+                          key={`${item.marketLabel}_${item.ticker}`}
+                          className={`rounded-xl border p-4 flex flex-col justify-between gap-3 ${
+                            existing ? 'border-[#254E70]/30 bg-[#254E70]/[0.02]' : 'border-[#E2DCD0] bg-white'
+                          }`}
+                        >
+                          <div className="space-y-2">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <SectorEmblem sector={item.sector} color={sectorMeta.color} size={32} />
+                                <div className="min-w-0">
+                                  <p className="text-[11px] text-[#5A6068] truncate font-mono">
+                                    {item.marketLabel} · {item.ticker}
+                                  </p>
+                                  <p className="text-sm font-bold text-[#1C1F22] truncate">{item.name}</p>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold whitespace-nowrap ${RISK_BADGE_CLASS[item.risk]}`}
+                                >
+                                  {RISK_LABEL_JA[item.risk]}
+                                </span>
+                                {existing && (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-[#185B43]/12 text-[#185B43] whitespace-nowrap">
+                                    {isApplied ? '適用済み' : '登録済み'}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <p className="text-[11px] text-[#5A6068]">{sectorMeta.label}</p>
+                            <p className="text-xs text-[#1C1F22] leading-relaxed">{item.reason}</p>
+                          </div>
+
+                          <div className="pt-2 border-t border-[#EEEAE0] flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => openPrefilledCustom(item)}
+                              disabled={Boolean(existing)}
+                              className="text-[11px] text-[#5A6068] hover:text-[#1C1F22] disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                            >
+                              手入力で編集
+                            </button>
+                            <button
+                              type="button"
+                              disabled={Boolean(existing) || Boolean(addingTicker)}
+                              onClick={() => handleAddDiscoveredStock(item)}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold rounded-md transition-colors whitespace-nowrap bg-[#185B43] text-white hover:bg-[#124835] disabled:bg-[#EAE4D8] disabled:text-[#6E6A61] disabled:cursor-not-allowed"
+                            >
+                              {isAdding ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : existing ? (
+                                <Check className="w-3.5 h-3.5" />
+                              ) : (
+                                <Plus className="w-3.5 h-3.5" />
+                              )}
+                              {isAdding
+                                ? '実値取得中...'
+                                : existing
+                                  ? isApplied
+                                    ? '適用済み'
+                                    : '登録済み'
+                                  : 'リストに追加'}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {discoverSources.length > 0 && (
+                    <div className="pt-3 border-t border-[#E2DCD0] space-y-1.5">
+                      <p className="text-[11px] font-bold text-[#5A6068]">参考出典</p>
+                      <ul className="flex flex-wrap gap-x-4 gap-y-1.5">
+                        {discoverSources
+                          .filter((src) => /^https?:\/\//i.test(src.url))
+                          .map((src) => (
+                            <li key={src.url} className="min-w-0 max-w-full">
+                              <a
+                                href={src.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-[11px] text-[#254E70] hover:underline break-all"
+                              >
+                                <span className="truncate max-w-[260px]">{src.title || src.url}</span>
+                                <ExternalLink className="w-3 h-3 shrink-0" />
+                              </a>
+                            </li>
+                          ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             <form onSubmit={handleCreateCustom} className="max-w-lg mx-auto space-y-4">
