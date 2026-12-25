@@ -1,6 +1,5 @@
 import { useState } from 'react';
-import { Check } from 'lucide-react';
-import { DIFFICULTY_CONFIG, TROPHY_IMAGE_PATH, formatDurationLabel, formatElapsedPeriod, getLevelFromXp } from '../game/data';
+import { DIFFICULTY_CONFIG, TROPHY_IMAGE_PATH, formatDurationLabel, formatElapsedPeriod } from '../game/data';
 import {
   computeFinalRank,
   formatSignedPct,
@@ -33,7 +32,6 @@ export function ResultScreen({
   const multiple = summary.multiple;
   const isAllStopLoss = state.gameOverReason === 'all_stop_loss';
   const rank = computeFinalRank(state);
-  const levelInfo = getLevelFromXp(state.xp);
 
   return (
     <div className="min-h-screen bg-[#F5F2EB] text-[#1C1F22]">
@@ -88,7 +86,7 @@ export function ResultScreen({
               {isAllStopLoss
                 ? 'ゲームセット（全保有銘柄に損切りフラグ点灯）'
                 : '運用終了'}{' '}
-              · ランク {rank.grade} · Lv.{levelInfo.level} {levelInfo.title}
+              · ランク {rank.grade}
             </p>
             <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-[#1C1F22]">
               {rank.title}
@@ -176,30 +174,17 @@ export function ResultScreen({
             </dl>
           </div>
 
-          <div className="bg-white border border-[#E2DCD0] rounded-xl p-6 space-y-4">
-            <h2 className="text-base font-bold text-[#1C1F22]">達成したクエスト</h2>
-            <div className="space-y-2.5">
-              {state.quests.map((q) => (
-                <div key={q.id} className="flex items-center gap-2.5 text-sm">
-                  <div
-                    className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 ${
-                      q.completed ? 'bg-[#185B43] text-white' : 'border border-[#C6BEB0]'
-                    }`}
-                  >
-                    {q.completed && <Check className="w-3 h-3" />}
-                  </div>
-                  <span className={q.completed ? 'font-bold text-[#1C1F22]' : 'text-[#5A6068]'}>
-                    {q.title}
-                  </span>
-                </div>
-              ))}
+          <div className="bg-white border border-[#E2DCD0] rounded-xl p-6 flex flex-col justify-between gap-4">
+            <div className="space-y-2">
+              <h2 className="text-base font-bold text-[#1C1F22]">ハイスコア記録</h2>
+              {highScore ? (
+                <p className="text-sm text-[#5A6068] tabular-nums">
+                  最高到達資産：{formatYen(highScore.bestTotalAssets)}（累計 {highScore.gamesPlayed} プレイ）
+                </p>
+              ) : (
+                <p className="text-sm text-[#5A6068]">今回のプレイ結果が最初の記録として保存されます。</p>
+              )}
             </div>
-
-            {highScore && (
-              <div className="pt-4 border-t border-[#EEEAE0] text-xs text-[#5A6068] tabular-nums">
-                最高到達資産：{formatYen(highScore.bestTotalAssets)}（累計 {highScore.gamesPlayed} プレイ）
-              </div>
-            )}
 
             <div className="pt-2 flex flex-wrap gap-3">
               <button

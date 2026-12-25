@@ -88,6 +88,18 @@ function inferRiskProfile(volatility: number): RiskProfile {
   return 'mid';
 }
 
+function buildYahooFinanceQuoteUrl(ticker: string, marketLabel: string): string {
+  const clean = ticker.trim().toUpperCase().replace(/\.T$/i, '');
+  if (!clean) return 'https://finance.yahoo.co.jp/';
+  if (marketLabel === '日本株') {
+    return `https://finance.yahoo.co.jp/quote/${encodeURIComponent(clean)}.T`;
+  }
+  if (marketLabel === '米国ETF') {
+    return `https://finance.yahoo.com/quote/${encodeURIComponent(clean)}`;
+  }
+  return `https://finance.yahoo.co.jp/quote/${encodeURIComponent(clean)}`;
+}
+
 export function RosterModal({
   selectedIds,
   customStocks,
@@ -964,36 +976,47 @@ export function RosterModal({
                             <p className="text-xs text-[#1C1F22] leading-relaxed">{item.reason}</p>
                           </div>
 
-                          <div className="pt-2 border-t border-[#EEEAE0] flex items-center justify-end gap-2">
-                            <button
-                              type="button"
-                              onClick={() => openPrefilledCustom(item)}
-                              disabled={Boolean(existing)}
-                              className="text-[11px] text-[#5A6068] hover:text-[#1C1F22] disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                          <div className="pt-2 border-t border-[#EEEAE0] flex flex-wrap items-center justify-between gap-2">
+                            <a
+                              href={buildYahooFinanceQuoteUrl(item.ticker, item.marketLabel)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-[11px] font-bold text-[#254E70] hover:underline whitespace-nowrap"
                             >
-                              手入力で編集
-                            </button>
-                            <button
-                              type="button"
-                              disabled={Boolean(existing) || Boolean(addingTicker)}
-                              onClick={() => handleAddDiscoveredStock(item)}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold rounded-md transition-colors whitespace-nowrap bg-[#185B43] text-white hover:bg-[#124835] disabled:bg-[#EAE4D8] disabled:text-[#6E6A61] disabled:cursor-not-allowed"
-                            >
-                              {isAdding ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              ) : existing ? (
-                                <Check className="w-3.5 h-3.5" />
-                              ) : (
-                                <Plus className="w-3.5 h-3.5" />
-                              )}
-                              {isAdding
-                                ? '実値取得中...'
-                                : existing
-                                  ? isApplied
-                                    ? '適用済み'
-                                    : '登録済み'
-                                  : 'リストに追加'}
-                            </button>
+                              <span>Yahoo!ファイナンスで確認</span>
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                            </a>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => openPrefilledCustom(item)}
+                                disabled={Boolean(existing)}
+                                className="text-[11px] text-[#5A6068] hover:text-[#1C1F22] disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                              >
+                                手入力で編集
+                              </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(existing) || Boolean(addingTicker)}
+                                onClick={() => handleAddDiscoveredStock(item)}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold rounded-md transition-colors whitespace-nowrap bg-[#185B43] text-white hover:bg-[#124835] disabled:bg-[#EAE4D8] disabled:text-[#6E6A61] disabled:cursor-not-allowed"
+                              >
+                                {isAdding ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : existing ? (
+                                  <Check className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Plus className="w-3.5 h-3.5" />
+                                )}
+                                {isAdding
+                                  ? '実値取得中...'
+                                  : existing
+                                    ? isApplied
+                                      ? '適用済み'
+                                      : '登録済み'
+                                    : 'リストに追加'}
+                              </button>
+                            </div>
                           </div>
                         </div>
                       );

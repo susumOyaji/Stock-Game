@@ -3,7 +3,7 @@
 @theme {
   --font-display: "Outfit", "Zen Kaku Gothic New", system-ui, sans-serif;
   --font-sans: "Zen Kaku Gothic New", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-mono: "Zen Kaku Gothic New", system-ui, -apple-system, sans-serif;
 }
 
 @layer base {
@@ -18,7 +18,8 @@
   }
 }
 
-.tabular-nums {
+.tabular-nums,
+.font-mono {
   font-variant-numeric: tabular-nums;
 }
 

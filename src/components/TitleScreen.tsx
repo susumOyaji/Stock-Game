@@ -251,7 +251,7 @@ export function TitleScreen({
               <p className="text-xs font-mono text-[#A47A29] mb-2">03 · 良い習慣をシナジー化</p>
               <h3 className="text-lg font-bold text-[#1C1F22] mb-2">分散・目標＝防御と成長報酬</h3>
               <p className="text-sm text-[#4E545C] leading-relaxed">
-                3業種以上の保有で「分散防御」が発動し下落ダメージを軽減。損切りラインや投資クエストも活用しながら、全銘柄が損切り状態にならないよう立ち回れます。
+                3業種以上の保有で「分散防御」が発動し下落ダメージを軽減。損切りラインを意識しながら、全銘柄が損切り状態にならないよう立ち回れます。
               </p>
             </article>
           </div>

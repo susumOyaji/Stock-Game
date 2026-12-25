@@ -4,10 +4,7 @@ import {
   REALTIME_EVENT_TICKS,
   STOCK_DEFINITIONS,
   TARGET_MULTIPLIER,
-  createInitialQuests,
-  createInitialSkills,
   formatElapsedPeriod,
-  getLevelFromXp,
   getLotSize,
 } from './data';
 import {
@@ -16,11 +13,11 @@ import {
   GameState,
   GroundedSource,
   LivePriceQuote,
+  MarketBenchmarks,
   MarketEvent,
   PriceFeedMode,
   PriceFetchIntervalSec,
   SavedHighScore,
-  SkillId,
   StockDefinition,
   StockNewsItem,
   StockState,
@@ -86,15 +83,6 @@ export function loadSavedGameState(): SavedGameSnapshot | null {
       return null;
     }
     // Normalize older snapshots that may still contain removed dividend fields/skills/quests
-    const cleanedQuests = Array.isArray(st.quests)
-      ? st.quests.filter((q) => q.id !== 'dividend_master')
-      : createInitialQuests();
-    const fallbackSkills = createInitialSkills(st.difficulty);
-    const rawSkills = st.skills as Partial<Record<SkillId, GameState['skills'][SkillId]>> | undefined;
-    const cleanedSkills: GameState['skills'] = {
-      scan: rawSkills?.scan ?? fallbackSkills.scan,
-      shield: rawSkills?.shield ?? fallbackSkills.shield,
-    };
     const safeEventTicks =
       typeof st.eventTicksLeft === 'number' &&
       Number.isFinite(st.eventTicksLeft) &&
@@ -113,8 +101,6 @@ export function loadSavedGameState(): SavedGameSnapshot | null {
         upcomingEventPoolIds: [],
         eventTicksLeft: safeEventTicks,
         eventDurationTicks: REALTIME_EVENT_TICKS,
-        quests: cleanedQuests,
-        skills: cleanedSkills,
       },
     };
   } catch {
@@ -124,17 +110,20 @@ export function loadSavedGameState(): SavedGameSnapshot | null {
 }
 
 export function formatYen(value: number): string {
+  if (!Number.isFinite(value)) return '—円';
   const rounded = Math.round(value);
   return `${rounded.toLocaleString('ja-JP')}円`;
 }
 
 export function formatSignedYen(value: number): string {
+  if (!Number.isFinite(value)) return '—円';
   const rounded = Math.round(value);
   const sign = rounded > 0 ? '+' : '';
   return `${sign}${rounded.toLocaleString('ja-JP')}円`;
 }
 
 export function formatSignedPct(pct: number): string {
+  if (!Number.isFinite(pct)) return '0.0%';
   const fixed = (pct * 100).toFixed(1);
   const sign = pct > 0 ? '+' : '';
   return `${sign}${fixed}%`;
@@ -184,42 +173,62 @@ export function saveHighScore(state: GameState): SavedHighScore {
 
 export function getHeldStopLossSummary(
   state: GameState,
-  stopLossPct: number
-): { heldCount: number; flaggedCount: number; allFlagged: boolean } {
+  stopLossPct: number,
+  marketDropThresholdPct = 0
+): {
+  heldCount: number;
+  ownedCount: number;
+  totalStockCount: number;
+  flaggedCount: number;
+  marketDragCount: number;
+  allFlagged: boolean;
+} {
   let heldCount = 0;
+  let ownedCount = 0;
   let flaggedCount = 0;
+  let marketDragCount = 0;
+  const totalStockCount = state.stockDefinitions.length;
   for (const def of state.stockDefinitions) {
     const s = state.stocks[def.id];
-    if (!s || s.shares <= 0) continue;
+    if (!s) continue;
+    const isOwned = s.shares > 0;
+    const hasConfiguredCost = Number.isFinite(s.avgCost) && s.avgCost > 0;
+    if (!isOwned && !hasConfiguredCost) continue;
+    if (isOwned) ownedCount++;
     heldCount++;
-    if (stopLossPct > 0 && getStopLossInfo(s, stopLossPct)?.isTriggered) {
-      flaggedCount++;
+    if (stopLossPct > 0) {
+      const info = getStopLossInfo(s, stopLossPct, {
+        def,
+        benchmarks: state.marketBenchmarks,
+        marketDropThresholdPct,
+      });
+      if (info?.isTriggered) {
+        flaggedCount++;
+      } else if (info?.isMarketDrag) {
+        marketDragCount++;
+      }
     }
   }
   return {
     heldCount,
+    ownedCount,
+    totalStockCount,
     flaggedCount,
+    marketDragCount,
     allFlagged: stopLossPct > 0 && heldCount > 0 && flaggedCount === heldCount,
   };
 }
 
 function finalizeIfAllStopLoss(
   state: GameState,
-  stopLossPct: number
+  stopLossPct: number,
+  marketDropThresholdPct = 0
 ): { state: GameState; justEnded: boolean } {
   if (state.screen === 'GAME_OVER') return { state, justEnded: false };
-  const summary = getHeldStopLossSummary(state, stopLossPct);
+  const summary = getHeldStopLossSummary(state, stopLossPct, marketDropThresholdPct);
   if (!summary.allFlagged) return { state, justEnded: false };
 
-  const endedState: GameState = {
-    ...state,
-    paused: true,
-    screen: 'GAME_OVER',
-    gameOverReason: 'all_stop_loss',
-    toastMessage: '全ての保有銘柄に損切りフラグが点灯しました（ゲームセット）',
-  };
-  saveHighScore(endedState);
-  return { state: endedState, justEnded: true };
+  return { state, justEnded: false };
 }
 
 export const LOADING_NEWS_EVENT: MarketEvent = {
@@ -277,8 +286,6 @@ export function createInitialGameState(
     goalAchieved: false,
     goalAchievedAtTicks: null,
     gameOverReason: null,
-    xp: 0,
-    level: 1,
     stockDefinitions: roster,
     stocks,
     currentEvent: LOADING_NEWS_EVENT,
@@ -287,8 +294,6 @@ export function createInitialGameState(
     realNewsSources: [],
     realNewsFetchedAt: null,
     stockNews: {},
-    skills: createInitialSkills(difficulty),
-    quests: createInitialQuests(),
     tradeLog: [],
     assetHistory: [config.initialCash],
     benchmarkHistory: [config.initialCash],
@@ -359,6 +364,86 @@ export function applyRosterUpdate(
     stocks: nextStocks,
     stockNews: nextStockNews,
     toastMessage: `投資先を更新しました（${nextRoster.length}銘柄 · 適用済み銘柄の内容は保持）`,
+  };
+}
+
+export function replaceStockInRoster(
+  state: GameState,
+  oldStockId: string,
+  newDef: StockDefinition,
+  options?: { sellHeldShares?: boolean }
+): GameState {
+  const oldDef = state.stockDefinitions.find((d) => d.id === oldStockId);
+  const oldStock = state.stocks[oldStockId];
+  if (!oldDef || !oldStock || oldDef.id === newDef.id) return state;
+
+  // Avoid creating duplicate entries if newDef is already active
+  const alreadyActive = state.stockDefinitions.some((d) => d.id === newDef.id);
+  const nextDefinitions = alreadyActive
+    ? state.stockDefinitions.filter((d) => d.id !== oldStockId)
+    : state.stockDefinitions.map((d) => (d.id === oldStockId ? newDef : d));
+
+  let nextCash = state.cash;
+  let nextTradeCount = state.tradeCount;
+  let nextTotalRealizedProfit = state.totalRealizedProfit;
+  let nextBestSingleTradeProfit = state.bestSingleTradeProfit;
+  let nextTradeLog = state.tradeLog;
+  let soldSummary = '';
+
+  if (options?.sellHeldShares && oldStock.shares > 0) {
+    const proceeds = oldStock.price * oldStock.shares;
+    const realizedProfit = (oldStock.price - oldStock.avgCost) * oldStock.shares;
+    nextCash += proceeds;
+    nextTradeCount += 1;
+    nextTotalRealizedProfit += realizedProfit;
+    nextBestSingleTradeProfit = Math.max(nextBestSingleTradeProfit, realizedProfit);
+    nextTradeLog = [
+      {
+        turn: state.mode === 'realtime' ? state.tickCount + 1 : state.turn,
+        stockId: oldStockId,
+        stockName: oldDef.name,
+        action: 'sell' as const,
+        shares: oldStock.shares,
+        price: oldStock.price,
+        realizedProfit,
+      },
+      ...state.tradeLog,
+    ].slice(0, 30);
+    soldSummary = `（${oldStock.shares.toLocaleString('ja-JP')}株売却 · 確定損益 ${formatSignedYen(realizedProfit)}）`;
+  }
+
+  const nextStocks: Record<string, StockState> = {};
+  const nextStockNews: GameState['stockNews'] = {};
+  for (const def of nextDefinitions) {
+    if (state.stocks[def.id]) {
+      nextStocks[def.id] = state.stocks[def.id];
+    } else {
+      nextStocks[def.id] = {
+        id: def.id,
+        price: def.basePrice,
+        prevPrice: def.basePrice,
+        history: [def.basePrice],
+        shares: 0,
+        avgCost: 0,
+        lastChangePct: 0,
+      };
+    }
+    if (state.stockNews[def.id]) {
+      nextStockNews[def.id] = state.stockNews[def.id];
+    }
+  }
+
+  return {
+    ...state,
+    cash: nextCash,
+    tradeCount: nextTradeCount,
+    totalRealizedProfit: nextTotalRealizedProfit,
+    bestSingleTradeProfit: nextBestSingleTradeProfit,
+    tradeLog: nextTradeLog,
+    stockDefinitions: nextDefinitions,
+    stocks: nextStocks,
+    stockNews: nextStockNews,
+    toastMessage: `「${oldDef.name}」を「${newDef.name}」に入れ替えました${soldSummary}`,
   };
 }
 
@@ -438,7 +523,6 @@ export function executeBuy(state: GameState, stockId: string, shares: number): G
     ...state,
     cash: Math.max(0, state.cash - cost),
     tradeCount: state.tradeCount + 1,
-    xp: state.xp + 12,
     stocks: {
       ...state.stocks,
       [stockId]: {
@@ -463,14 +547,15 @@ export function executeBuy(state: GameState, stockId: string, shares: number): G
   };
 
   nextState.distinctSectorsPeak = Math.max(nextState.distinctSectorsPeak, getHeldSectorCount(nextState));
-  return evaluateQuests(nextState);
+  return nextState;
 }
 
 export function executeSell(
   state: GameState,
   stockId: string,
   shares: number,
-  stopLossPct = 0
+  stopLossPct = 0,
+  marketDropThresholdPct = 0
 ): GameState {
   if (!Number.isInteger(shares) || shares <= 0) return state;
   const stock = state.stocks[stockId];
@@ -493,7 +578,6 @@ export function executeSell(
     tradeCount: state.tradeCount + 1,
     totalRealizedProfit: state.totalRealizedProfit + realizedProfit,
     bestSingleTradeProfit: Math.max(state.bestSingleTradeProfit, realizedProfit),
-    xp: state.xp + (realizedProfit > 0 ? 22 : 10),
     stocks: {
       ...state.stocks,
       [stockId]: {
@@ -518,7 +602,7 @@ export function executeSell(
     toastMessage: `${def.name} を ${qtyLabel} 売却（確定損益 ${formatSignedYen(realizedProfit)}）`,
   };
 
-  return finalizeIfAllStopLoss(evaluateQuests(nextState), stopLossPct).state;
+  return finalizeIfAllStopLoss(nextState, stopLossPct, marketDropThresholdPct).state;
 }
 
 export function updateStockAvgCost(
@@ -652,139 +736,20 @@ function getEffectiveExpectedShift(
   return { globalPart, sectorPart };
 }
 
-function applyForecasts(state: GameState): Record<string, StockState> {
-  const config = DIFFICULTY_CONFIG[state.difficulty];
-  const nextStocks: Record<string, StockState> = { ...state.stocks };
-  for (const def of state.stockDefinitions) {
-    const s = state.stocks[def.id];
-    const { globalPart, sectorPart } = getEffectiveExpectedShift(
-      def,
-      state.currentEvent,
-      config.crashSeverityMult
-    );
-    const expected = globalPart + sectorPart + def.trendBias;
-    const band = def.volatility * config.volatilityMult * 0.55;
-    const low = Math.round((expected - band) * 100);
-    const high = Math.round((expected + band) * 100);
-    const trend = expected >= 0.02 ? 'up' : expected <= -0.02 ? 'down' : 'flat';
-    nextStocks[def.id] = {
-      ...s,
-      forecastLow: low,
-      forecastHigh: high,
-      forecastTrend: trend,
-    };
-  }
-  return nextStocks;
-}
-
-export function activateSkill(state: GameState, skillId: SkillId): GameState {
-  const skill = state.skills[skillId];
-  if (!skill) return state;
-
-  const isRealtime = state.mode === 'realtime';
-  if (isRealtime) {
-    if (skill.cooldownTicksLeft > 0 || skill.activeTicksLeft > 0) return state;
-  } else {
-    if (skill.usesLeft <= 0 || skill.activeThisTurn) return state;
-  }
-
-  const nextSkills = {
-    ...state.skills,
-    [skillId]: {
-      ...skill,
-      usesLeft: isRealtime ? skill.usesLeft : skill.usesLeft - 1,
-      activeThisTurn: true,
-      activeTicksLeft: isRealtime ? 20 : 0,
-      cooldownTicksLeft: isRealtime ? skill.cooldownDuration : 0,
-    },
-  };
-
-  let nextStocks = state.stocks;
-  let toast = `${skill.name} を発動しました`;
-
-  if (skillId === 'scan') {
-    nextStocks = applyForecasts(state);
-    toast = '決算スキャン発動：20秒間、予想レンジを表示します';
-  } else if (skillId === 'shield') {
-    toast = '防御シールド発動：20秒間、下落ダメージを半減します';
-  }
-
-  return {
-    ...state,
-    skills: nextSkills,
-    stocks: nextStocks,
-    xp: state.xp + 20,
-    toastMessage: toast,
-  };
-}
-
-function evaluateQuests(state: GameState): GameState {
-  const sectorCount = getHeldSectorCount(state);
-  let bonusXp = 0;
-  let bonusCash = 0;
-
-  const nextQuests = state.quests.map((q) => {
-    if (q.completed) return q;
-
-    if (q.id === 'diversify_3') {
-      const done = sectorCount >= 3;
-      if (done) {
-        bonusXp += q.xpReward;
-        bonusCash += q.cashBonus;
-      }
-      return {
-        ...q,
-        completed: done,
-        progressText: `${Math.min(sectorCount, 3)} / 3 業種`,
-      };
-    }
-
-    if (q.id === 'realize_profit') {
-      const current = Math.max(0, Math.round(state.totalRealizedProfit));
-      const done = state.totalRealizedProfit >= 30000;
-      if (done) {
-        bonusXp += q.xpReward;
-        bonusCash += q.cashBonus;
-      }
-      return {
-        ...q,
-        completed: done,
-        progressText: `${Math.min(current, 30000).toLocaleString('ja-JP')} / 30,000円`,
-      };
-    }
-
-    return q;
-  });
-
-  const newXp = state.xp + bonusXp;
-  const newLevel = getLevelFromXp(newXp).level;
-
-  return {
-    ...state,
-    quests: nextQuests,
-    xp: newXp,
-    level: newLevel,
-    cash: state.cash + bonusCash,
-  };
-}
-
 export function stepRealtimeTick(
   state: GameState,
-  stopLossPct = 0
+  stopLossPct = 0,
+  marketDropThresholdPct = 0
 ): {
   nextState: GameState;
-  soundCue: 'game_over' | 'quest' | 'crash' | 'event_shift' | null;
+  soundCue: 'game_over' | 'crash' | 'event_shift' | null;
 } {
   const config = DIFFICULTY_CONFIG[state.difficulty];
   const activeEvent = state.currentEvent;
   const heldSectors = getHeldSectorCount(state);
   const diversificationBonusActive = heldSectors >= 3;
-  const shieldActive = state.skills.shield.activeTicksLeft > 0;
-  const scanActive = state.skills.scan.activeTicksLeft > 0;
 
   const nextTickCount = state.tickCount + 1;
-
-  const prevQuestDoneIds = new Set(state.quests.filter((q) => q.completed).map((q) => q.id));
 
   const isLiveMode = state.priceFeedMode === 'yahoo';
   const tickScale = 0.2;
@@ -811,10 +776,6 @@ export function stepRealtimeTick(
     pctChange = Math.max(-0.11, Math.min(0.12, pctChange));
     benchmarkPctSum += drift + globalPart * tickScale + sectorPart * tickScale + randomNoise * 0.35;
 
-    if (shieldActive && s.shares > 0 && pctChange < 0) {
-      pctChange *= 0.5;
-    }
-
     const newPrice = isLiveMode
       ? s.price
       : Math.max(200, Math.round((s.price * (1 + pctChange)) / 10) * 10);
@@ -830,9 +791,6 @@ export function stepRealtimeTick(
       price: newPrice,
       history: nextHistory,
       lastChangePct: actualPct,
-      forecastLow: scanActive ? s.forecastLow : undefined,
-      forecastHigh: scanActive ? s.forecastHigh : undefined,
-      forecastTrend: scanActive ? s.forecastTrend : undefined,
     };
   }
 
@@ -847,47 +805,19 @@ export function stepRealtimeTick(
   const eventRotated = false;
   const newToast = state.toastMessage;
 
-  const tickSkill = (sk: GameState['skills'][SkillId]) => {
-    const nextActive = Math.max(0, sk.activeTicksLeft - 1);
-    const nextCooldown = Math.max(0, sk.cooldownTicksLeft - 1);
-    return {
-      ...sk,
-      activeTicksLeft: nextActive,
-      activeThisTurn: nextActive > 0,
-      cooldownTicksLeft: nextCooldown,
-    };
-  };
-
-  const nextSkills = {
-    scan: tickSkill(state.skills.scan),
-    shield: tickSkill(state.skills.shield),
-  };
-
-  const draft: GameState = {
+  const evaluated: GameState = {
     ...state,
     tickCount: nextTickCount,
     cash: state.cash,
     stocks: nextStocks,
-    xp: state.xp + (nextTickCount % 3 === 0 ? 8 : 0) + (eventRotated && activeEvent.isCrash ? 25 : 0),
     benchmarkValue: nextBenchmark,
     cashOnlyValue: nextCashOnly,
     survivedCrash: state.survivedCrash || (eventRotated && Boolean(activeEvent.isCrash)),
     currentEvent: nextEvent,
     eventTicksLeft: nextEventTicks,
     eventDurationTicks: REALTIME_EVENT_TICKS,
-    skills: nextSkills,
     toastMessage: newToast,
   };
-
-  if (eventRotated && nextSkills.scan.activeTicksLeft > 0) {
-    draft.stocks = applyForecasts(draft);
-  }
-
-  const evaluated = evaluateQuests(draft);
-  const completedNow = evaluated.quests.filter((q) => q.completed && !prevQuestDoneIds.has(q.id));
-  if (completedNow.length > 0) {
-    evaluated.toastMessage = `クエスト達成：「${completedNow[0].title}」ボーナス +${formatYen(completedNow[0].cashBonus)}`;
-  }
 
   const totalAssets = getTotalAssets(evaluated);
   const peakAssets = Math.max(evaluated.peakAssets, totalAssets);
@@ -897,15 +827,16 @@ export function stepRealtimeTick(
   evaluated.maxDrawdownPct = Math.max(evaluated.maxDrawdownPct, drawdown);
   evaluated.assetHistory = [...evaluated.assetHistory, totalAssets].slice(-MAX_HISTORY_POINTS);
   evaluated.benchmarkHistory = [...evaluated.benchmarkHistory, nextBenchmark].slice(-MAX_HISTORY_POINTS);
-  evaluated.level = getLevelFromXp(evaluated.xp).level;
 
-  const { state: checkedState, justEnded } = finalizeIfAllStopLoss(evaluated, stopLossPct);
+  const { state: checkedState, justEnded } = finalizeIfAllStopLoss(
+    evaluated,
+    stopLossPct,
+    marketDropThresholdPct
+  );
 
-  let soundCue: 'game_over' | 'quest' | 'crash' | 'event_shift' | null = null;
+  let soundCue: 'game_over' | 'crash' | 'event_shift' | null = null;
   if (justEnded) {
     soundCue = 'game_over';
-  } else if (completedNow.length > 0) {
-    soundCue = 'quest';
   } else if (eventRotated && nextEvent.isCrash) {
     soundCue = 'crash';
   } else if (eventRotated) {
@@ -934,7 +865,11 @@ export function applyLivePrices(
   quotes: LivePriceQuote[],
   usdJpyRate: number | null,
   fetchedAt: string,
-  stopLossPct = 0
+  stopLossPct = 0,
+  options?: {
+    benchmarks?: MarketBenchmarks | null;
+    marketDropThresholdPct?: number;
+  }
 ): GameState {
   if (quotes.length === 0) return state;
   const quoteMap = new Map(quotes.map((q) => [q.stockId, q]));
@@ -982,6 +917,7 @@ export function applyLivePrices(
     stocks: nextStocks,
     lastPricesFetchedAt: fetchedAt,
     usdJpyRate: usdJpyRate ?? state.usdJpyRate,
+    marketBenchmarks: options?.benchmarks ?? state.marketBenchmarks,
     toastMessage: `Yahoo!ファイナンス Japan から現在価格を更新しました（${updatedCount}銘柄）`,
   };
 
@@ -994,7 +930,11 @@ export function applyLivePrices(
     ? [totalAssets]
     : [...updatedState.assetHistory, totalAssets].slice(-MAX_HISTORY_POINTS);
 
-  return finalizeIfAllStopLoss(updatedState, stopLossPct).state;
+  return finalizeIfAllStopLoss(
+    updatedState,
+    stopLossPct,
+    options?.marketDropThresholdPct ?? 0
+  ).state;
 }
 
 export interface StockBreakEvenInfo {
@@ -1020,22 +960,85 @@ export function getStockBreakEven(stock: StockState): StockBreakEvenInfo | null 
 
 export interface StopLossInfo {
   thresholdPct: number; // positive number, e.g. 8 means -8%
+  hardThresholdPct: number; // final floor when softened by market selloff, e.g. 12 means -12%
   triggerPrice: number; // avgCost * (1 - thresholdPct / 100)
+  hardTriggerPrice: number; // avgCost * (1 - hardThresholdPct / 100)
   diffPctFromCost: number; // (price - avgCost) / avgCost
-  isTriggered: boolean; // price <= triggerPrice
+  isTriggered: boolean; // hard stop-loss flag (counts toward game set)
+  isMarketDrag: boolean; // hit base line during benchmark selloff, above hard floor
   isHeld: boolean; // shares > 0
+  marketDragActive: boolean;
+  benchmarkLabel?: string;
+  benchmarkChangePct?: number; // decimal e.g. -0.024 = -2.4%
 }
 
-export function getStopLossInfo(stock: StockState, thresholdPct: number): StopLossInfo | null {
-  if (thresholdPct <= 0 || stock.avgCost <= 0) return null;
+function pickBenchmarkForStock(
+  def?: StockDefinition,
+  benchmarks?: MarketBenchmarks | null
+) {
+  if (!benchmarks || typeof benchmarks !== 'object') return undefined;
+  const rawTicker = typeof def?.ticker === 'string' ? def.ticker.replace(/\.T$/i, '') : '';
+  const isJp =
+    def?.marketLabel === '日本株' ||
+    Boolean(rawTicker && (/^[0-9]{4}$/.test(rawTicker) || /^[0-9]{3}[A-Z]$/i.test(rawTicker)));
+  const candidate = isJp
+    ? benchmarks.nikkei ?? benchmarks.sp500
+    : benchmarks.sp500 ?? benchmarks.nikkei;
+  if (!candidate || typeof candidate.changePct !== 'number' || !Number.isFinite(candidate.changePct)) {
+    return undefined;
+  }
+  return candidate;
+}
+
+export function getStopLossInfo(
+  stock: StockState,
+  thresholdPct: number,
+  options?: {
+    def?: StockDefinition;
+    benchmarks?: MarketBenchmarks | null;
+    marketDropThresholdPct?: number;
+  }
+): StopLossInfo | null {
+  if (
+    !stock ||
+    !Number.isFinite(thresholdPct) ||
+    thresholdPct <= 0 ||
+    !Number.isFinite(stock.avgCost) ||
+    stock.avgCost <= 0 ||
+    !Number.isFinite(stock.price)
+  ) {
+    return null;
+  }
   const triggerPrice = stock.avgCost * (1 - thresholdPct / 100);
+  const hardThresholdPct = Math.round(thresholdPct * 1.5 * 10) / 10;
+  const hardTriggerPrice = stock.avgCost * (1 - hardThresholdPct / 100);
   const diffPctFromCost = (stock.price - stock.avgCost) / stock.avgCost;
+
+  const rawDropLimit = options?.marketDropThresholdPct ?? 0;
+  const dropLimitPct = Number.isFinite(rawDropLimit) ? rawDropLimit : 0;
+  const benchmark = pickBenchmarkForStock(options?.def, options?.benchmarks);
+  const marketDragActive =
+    dropLimitPct > 0 &&
+    benchmark !== undefined &&
+    benchmark.changePct * 100 <= -dropLimitPct;
+
+  const hitBase = stock.price <= triggerPrice;
+  const hitHard = stock.price <= hardTriggerPrice;
+  const isTriggered = marketDragActive ? hitHard : hitBase;
+  const isMarketDrag = marketDragActive && hitBase && !hitHard;
+
   return {
     thresholdPct,
+    hardThresholdPct,
     triggerPrice,
+    hardTriggerPrice,
     diffPctFromCost,
-    isTriggered: stock.price <= triggerPrice,
+    isTriggered,
+    isMarketDrag,
     isHeld: stock.shares > 0,
+    marketDragActive,
+    benchmarkLabel: benchmark?.label,
+    benchmarkChangePct: benchmark?.changePct,
   };
 }
 
@@ -1071,9 +1074,6 @@ export function applyRealNewsDeck(
       ? state.toastMessage
       : `マッチしたニュースを更新しました（計 ${matchedStockTotal}件）`,
   };
-  if (nextState.skills.scan.activeTicksLeft > 0 || nextState.skills.scan.activeThisTurn) {
-    nextState.stocks = applyForecasts(nextState);
-  }
   return nextState;
 }
 

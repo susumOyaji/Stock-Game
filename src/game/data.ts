@@ -1,4 +1,4 @@
-import { Difficulty, MarketEvent, PriceFeedMode, PriceFetchIntervalSec, Quest, SkillState, StockDefinition } from './types';
+import { Difficulty, MarketEvent, PriceFeedMode, PriceFetchIntervalSec, StockDefinition } from './types';
 
 export const TARGET_MULTIPLIER = 10;
 export const REALTIME_EVENT_TICKS = 30; // 30 real seconds
@@ -79,6 +79,28 @@ export function saveStopLossPct(pct: number): void {
   }
 }
 
+export const MARKET_DROP_THRESHOLD_OPTIONS = [0, 1, 1.5, 2, 3, 4, 5] as const;
+export const MARKET_DROP_STORAGE_KEY = 'kabu_quest_market_drop_pct_v1';
+
+export function loadMarketDropThresholdPct(): number {
+  try {
+    const raw = localStorage.getItem(MARKET_DROP_STORAGE_KEY);
+    if (raw === null) return 2;
+    const num = Number(raw);
+    return (MARKET_DROP_THRESHOLD_OPTIONS as readonly number[]).includes(num) ? num : 2;
+  } catch {
+    return 2;
+  }
+}
+
+export function saveMarketDropThresholdPct(pct: number): void {
+  try {
+    localStorage.setItem(MARKET_DROP_STORAGE_KEY, String(pct));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export const SPEED_INTERVAL_MS: Record<1, number> = {
   1: 1000, // Exact real-time: 1 tick per 1 real second
 };
@@ -116,7 +138,6 @@ export const DIFFICULTY_CONFIG: Record<
     initialCash: number;
     volatilityMult: number;
     crashSeverityMult: number;
-    skillCharges: { scan: number; shield: number };
   }
 > = {
   beginner: {
@@ -125,7 +146,6 @@ export const DIFFICULTY_CONFIG: Record<
     initialCash: 3000000,
     volatilityMult: 0.78,
     crashSeverityMult: 0.7,
-    skillCharges: { scan: 3, shield: 3 },
   },
   standard: {
     label: 'スタンダード',
@@ -133,7 +153,6 @@ export const DIFFICULTY_CONFIG: Record<
     initialCash: 3000000,
     volatilityMult: 1.0,
     crashSeverityMult: 1.0,
-    skillCharges: { scan: 2, shield: 2 },
   },
   hard: {
     label: 'ハード',
@@ -141,7 +160,6 @@ export const DIFFICULTY_CONFIG: Record<
     initialCash: 3000000,
     volatilityMult: 1.25,
     crashSeverityMult: 1.28,
-    skillCharges: { scan: 2, shield: 1 },
   },
 };
 
@@ -642,74 +660,3 @@ export const MARKET_EVENTS: MarketEvent[] = [
     hintText: '攻撃的な成長株が特に有利な追い風局面',
   },
 ];
-
-export function createInitialSkills(difficulty: Difficulty): Record<SkillState['id'], SkillState> {
-  const charges = DIFFICULTY_CONFIG[difficulty].skillCharges;
-  return {
-    scan: {
-      id: 'scan',
-      name: '決算スキャン',
-      shortDesc: '全銘柄の値動き予想レンジを表示（20秒間有効）',
-      usesLeft: charges.scan,
-      activeThisTurn: false,
-      activeTicksLeft: 0,
-      cooldownTicksLeft: 0,
-      cooldownDuration: 40,
-    },
-    shield: {
-      id: 'shield',
-      name: '防御シールド',
-      shortDesc: '保有株の下落ダメージを半減（20秒間有効）',
-      usesLeft: charges.shield,
-      activeThisTurn: false,
-      activeTicksLeft: 0,
-      cooldownTicksLeft: 0,
-      cooldownDuration: 50,
-    },
-  };
-}
-
-export function createInitialQuests(): Quest[] {
-  return [
-    {
-      id: 'diversify_3',
-      title: '3セクター分散パーティ',
-      conditionLabel: '同時に3業種以上の銘柄を保有する',
-      xpReward: 120,
-      cashBonus: 25000,
-      completed: false,
-      progressText: '0 / 3 業種',
-    },
-    {
-      id: 'realize_profit',
-      title: 'はじめての利益確定',
-      conditionLabel: '売却による確定利益の合計が +30,000円 に到達',
-      xpReward: 150,
-      cashBonus: 30000,
-      completed: false,
-      progressText: '0 / 30,000円',
-    },
-  ];
-}
-
-export const INVESTOR_LEVEL_TITLES: Array<{ level: number; minXp: number; title: string }> = [
-  { level: 1, minXp: 0, title: '見習いトレーダー' },
-  { level: 2, minXp: 120, title: '分散の使い手' },
-  { level: 3, minXp: 280, title: '相場ハンター' },
-  { level: 4, minXp: 460, title: '市場の賢者' },
-  { level: 5, minXp: 680, title: '伝説の投資家' },
-];
-
-export function getLevelFromXp(xp: number): { level: number; title: string; nextXp: number; progressPct: number } {
-  let current = INVESTOR_LEVEL_TITLES[0];
-  let next = INVESTOR_LEVEL_TITLES[1];
-  for (let i = 0; i < INVESTOR_LEVEL_TITLES.length; i++) {
-    if (xp >= INVESTOR_LEVEL_TITLES[i].minXp) {
-      current = INVESTOR_LEVEL_TITLES[i];
-      next = INVESTOR_LEVEL_TITLES[i + 1] ?? current;
-    }
-  }
-  const span = Math.max(1, next.minXp - current.minXp);
-  const progressPct = next.level === current.level ? 100 : Math.min(100, Math.round(((xp - current.minXp) / span) * 100));
-  return { level: current.level, title: current.title, nextXp: next.minXp, progressPct };
-}

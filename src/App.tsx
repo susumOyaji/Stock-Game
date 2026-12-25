@@ -5,6 +5,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PlayScreen } from './components/PlayScreen';
+import { FlaggedStockEntry, ReplacementModal } from './components/ReplacementModal';
 import { ResultScreen } from './components/ResultScreen';
 import { RosterModal } from './components/RosterModal';
 import { TitleScreen } from './components/TitleScreen';
@@ -14,6 +15,7 @@ import {
   STOCK_CATALOG,
   loadCustomStocks,
   loadHiddenCatalogIds,
+  loadMarketDropThresholdPct,
   loadPriceFeedPrefs,
   loadSelectedRosterIds,
   loadStockOverrides,
@@ -21,6 +23,7 @@ import {
   resolveRosterDefinitions,
   saveCustomStocks,
   saveHiddenCatalogIds,
+  saveMarketDropThresholdPct,
   savePriceFeedPrefs,
   saveSelectedRosterIds,
   saveStockOverrides,
@@ -28,7 +31,6 @@ import {
 } from './game/data';
 import {
   SavedGameSnapshot,
-  activateSkill,
   applyLivePrices,
   applyRealNewsDeck,
   applyRosterUpdate,
@@ -37,6 +39,7 @@ import {
   executeBuy,
   executeSell,
   finishRealtimeSession,
+  getStopLossInfo,
   loadHighScore,
   loadSavedGameState,
   saveGameState,
@@ -50,11 +53,11 @@ import {
   GameState,
   GroundedSource,
   LivePriceQuote,
+  MarketBenchmarks,
   MarketEvent,
   PriceFeedMode,
   PriceFetchIntervalSec,
   SavedHighScore,
-  SkillId,
   StockDefinition,
   StockNewsItem,
 } from './game/types';
@@ -69,6 +72,15 @@ export default function App() {
   const [hiddenCatalogIds, setHiddenCatalogIds] = useState<string[]>(() => loadHiddenCatalogIds());
   const [selectedRosterIds, setSelectedRosterIds] = useState<string[]>(() => loadSelectedRosterIds());
   const [rosterModalOpen, setRosterModalOpen] = useState(false);
+  const [replaceModalState, setReplaceModalState] = useState<{
+    open: boolean;
+    targetStockId?: string;
+  }>({ open: false });
+  const [replacedStockHint, setReplacedStockHint] = useState<{
+    oldId: string;
+    newId: string;
+    nonce: number;
+  } | null>(null);
   const [highScore, setHighScore] = useState<SavedHighScore | null>(() => loadHighScore());
   const [prevBestClearSeconds, setPrevBestClearSeconds] = useState<number | null>(
     () => loadHighScore()?.bestClearSeconds ?? null
@@ -84,6 +96,15 @@ export default function App() {
     setStopLossPct(nextPct);
     saveStopLossPct(nextPct);
   }, []);
+  const [marketDropThresholdPct, setMarketDropThresholdPct] = useState<number>(() =>
+    loadMarketDropThresholdPct()
+  );
+  const marketDropThresholdPctRef = useRef(marketDropThresholdPct);
+  marketDropThresholdPctRef.current = marketDropThresholdPct;
+  const handleChangeMarketDropThresholdPct = useCallback((nextPct: number) => {
+    setMarketDropThresholdPct(nextPct);
+    saveMarketDropThresholdPct(nextPct);
+  }, []);
   const [savedGame, setSavedGame] = useState<SavedGameSnapshot | null>(() => loadSavedGameState());
   const [gameState, setGameState] = useState<GameState | null>(null);
   const [muted, setMuted] = useState(false);
@@ -96,6 +117,10 @@ export default function App() {
   );
   const liveFetchInFlightRef = useRef(false);
   const newsFetchInFlightRef = useRef(false);
+  const pendingNewsFetchRef = useRef<{
+    stocks: StockDefinition[];
+    options?: { forceRefresh?: boolean; silent?: boolean; forceReplaceCurrent?: boolean };
+  } | null>(null);
   const latestGameStateRef = useRef<GameState | null>(null);
   latestGameStateRef.current = gameState;
 
@@ -104,12 +129,38 @@ export default function App() {
     [selectedRosterIds, customStocks, stockOverrides]
   );
 
-  // Real-time endless market simulation loop (pause automatically when editing roster)
+  const allRegisteredStocks = useMemo(() => {
+    const effectiveCatalog = STOCK_CATALOG.filter(
+      (item) => !hiddenCatalogIds.includes(item.id)
+    ).map((item) => stockOverrides[item.id] ?? item);
+    return [...effectiveCatalog, ...customStocks];
+  }, [hiddenCatalogIds, stockOverrides, customStocks]);
+
+  const flaggedStopLossEntries = useMemo<FlaggedStockEntry[]>(() => {
+    if (!gameState || stopLossPct <= 0) return [];
+    const list: FlaggedStockEntry[] = [];
+    for (const def of gameState.stockDefinitions) {
+      const stock = gameState.stocks[def.id];
+      if (!stock) continue;
+      const info = getStopLossInfo(stock, stopLossPct, {
+        def,
+        benchmarks: gameState.marketBenchmarks,
+        marketDropThresholdPct,
+      });
+      if (info?.isTriggered) {
+        list.push({ def, stock, info });
+      }
+    }
+    return list;
+  }, [gameState, stopLossPct, marketDropThresholdPct]);
+
+  // Real-time endless market simulation loop (pause automatically when editing roster or replacing)
   const isRealtimeRunning =
     gameState?.screen === 'PLAYING' &&
     gameState.mode === 'realtime' &&
     !gameState.paused &&
-    !rosterModalOpen;
+    !rosterModalOpen &&
+    !replaceModalState.open;
   const activeSpeed = gameState?.speed ?? 1;
 
   useEffect(() => {
@@ -120,11 +171,13 @@ export default function App() {
         if (!prev || prev.screen !== 'PLAYING' || prev.mode !== 'realtime' || prev.paused) {
           return prev;
         }
-        const { nextState, soundCue } = stepRealtimeTick(prev, stopLossPctRef.current);
+        const { nextState, soundCue } = stepRealtimeTick(
+          prev,
+          stopLossPctRef.current,
+          marketDropThresholdPctRef.current
+        );
         if (soundCue === 'game_over' || soundCue === 'crash') {
           playSound('crash', prev.muted);
-        } else if (soundCue === 'quest') {
-          playSound('quest', prev.muted);
         } else if (soundCue === 'event_shift') {
           playSound('turn_up', prev.muted);
         }
@@ -172,9 +225,15 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && rosterModalOpen) {
-        setRosterModalOpen(false);
-        return;
+      if (e.key === 'Escape') {
+        if (replaceModalState.open) {
+          setReplaceModalState({ open: false });
+          return;
+        }
+        if (rosterModalOpen) {
+          setRosterModalOpen(false);
+          return;
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -204,6 +263,7 @@ export default function App() {
         const data = (await response.json()) as {
           fetchedAt?: string;
           usdJpyRate?: number | null;
+          benchmarks?: MarketBenchmarks;
           quotes?: LivePriceQuote[];
           errors?: string[];
           error?: string;
@@ -221,7 +281,11 @@ export default function App() {
             data.quotes!,
             data.usdJpyRate ?? null,
             data.fetchedAt ?? new Date().toISOString(),
-            stopLossPctRef.current
+            stopLossPctRef.current,
+            {
+              benchmarks: data.benchmarks ?? null,
+              marketDropThresholdPct: marketDropThresholdPctRef.current,
+            }
           );
           if (next.screen === 'GAME_OVER' && prev.screen !== 'GAME_OVER') {
             playSound('crash', prev.muted);
@@ -247,7 +311,8 @@ export default function App() {
     gameState.priceFeedMode === 'yahoo' &&
     gameState.priceFetchIntervalSec > 0 &&
     !gameState.paused &&
-    !rosterModalOpen;
+    !rosterModalOpen &&
+    !replaceModalState.open;
   const activeStockDefsRef = useRef<StockDefinition[]>([]);
   activeStockDefsRef.current = gameState?.stockDefinitions ?? [];
 
@@ -271,7 +336,11 @@ export default function App() {
       stocks: StockDefinition[],
       options?: { forceRefresh?: boolean; silent?: boolean; forceReplaceCurrent?: boolean }
     ) => {
-      if (newsFetchInFlightRef.current || stocks.length === 0) return;
+      if (stocks.length === 0) return;
+      if (newsFetchInFlightRef.current) {
+        pendingNewsFetchRef.current = { stocks, options };
+        return;
+      }
       newsFetchInFlightRef.current = true;
       setRealNewsLoading(true);
       if (!options?.silent) {
@@ -332,6 +401,11 @@ export default function App() {
       } finally {
         newsFetchInFlightRef.current = false;
         setRealNewsLoading(false);
+        const queued = pendingNewsFetchRef.current;
+        if (queued) {
+          pendingNewsFetchRef.current = null;
+          void fetchMarketNews(queued.stocks, queued.options);
+        }
       }
     },
     [muted]
@@ -471,12 +545,15 @@ export default function App() {
     const nextRoster = resolveRosterDefinitions(dedupedIds, customStocks, stockOverrides);
     if (gameState) {
       const hasAdded = nextRoster.some((d) => !gameState.stocks[d.id]);
+      const needsNews = nextRoster.some(
+        (d) => !gameState.stocks[d.id] || !(gameState.stockNews[d.id]?.length)
+      );
       setGameState((prev) => (prev ? applyRosterUpdate(prev, nextRoster) : prev));
-      if (hasAdded) {
-        if (priceFeedMode === 'yahoo') {
-          setNextPriceFetchInSec(priceFetchIntervalSec);
-          void fetchLivePrices(nextRoster, false);
-        }
+      if (hasAdded && priceFeedMode === 'yahoo') {
+        setNextPriceFetchInSec(priceFetchIntervalSec);
+        void fetchLivePrices(nextRoster, false);
+      }
+      if (needsNews) {
         void fetchMarketNews(nextRoster, {
           forceRefresh: false,
           silent: true,
@@ -531,15 +608,33 @@ export default function App() {
     }
 
     // Sync active game definition immediately so edits reflect without losing progress
+    const prevActive = gameState?.stockDefinitions.find((d) => d.id === updated.id);
+    const identityChanged =
+      Boolean(prevActive) &&
+      (prevActive?.name !== updated.name || prevActive?.ticker !== updated.ticker);
     setGameState((prev) => {
       if (!prev) return prev;
       if (!prev.stockDefinitions.some((d) => d.id === updated.id)) return prev;
+      const nextStockNews = identityChanged
+        ? Object.fromEntries(Object.entries(prev.stockNews).filter(([k]) => k !== updated.id))
+        : prev.stockNews;
       return {
         ...prev,
         stockDefinitions: prev.stockDefinitions.map((d) => (d.id === updated.id ? updated : d)),
+        stockNews: nextStockNews,
         toastMessage: `「${updated.name}」の銘柄設定を更新しました`,
       };
     });
+    if (identityChanged && gameState) {
+      const updatedRoster = gameState.stockDefinitions.map((d) =>
+        d.id === updated.id ? updated : d
+      );
+      void fetchMarketNews(updatedRoster, {
+        forceRefresh: true,
+        silent: true,
+        forceReplaceCurrent: false,
+      });
+    }
   };
 
   const handleResetOverride = (id: string) => {
@@ -595,18 +690,61 @@ export default function App() {
     saveHiddenCatalogIds([]);
   };
 
+  const handleOpenReplaceModal = (stockId?: string) => {
+    setReplaceModalState({ open: true, targetStockId: stockId });
+  };
+
+  const handleAddReplacementStock = ({
+    newStock,
+    isExistingRegistered,
+  }: {
+    newStock: StockDefinition;
+    isExistingRegistered: boolean;
+  }) => {
+    if (!isExistingRegistered) {
+      handleAddCustomStock(newStock);
+    }
+
+    setSelectedRosterIds((prev) => {
+      if (prev.includes(newStock.id)) return prev;
+      const deduped = Array.from(new Set([...prev, newStock.id]));
+      saveSelectedRosterIds(deduped);
+      return deduped;
+    });
+
+    const current = latestGameStateRef.current;
+    if (!current) return;
+
+    const alreadyActive = current.stockDefinitions.some((d) => d.id === newStock.id);
+    const nextRoster = alreadyActive
+      ? current.stockDefinitions
+      : [...current.stockDefinitions, newStock];
+
+    const updated = applyRosterUpdate(current, nextRoster);
+    setGameState({
+      ...updated,
+      toastMessage: `「${newStock.name}」を追加して選択枠に入れました（計 ${nextRoster.length}銘柄）`,
+    });
+    setReplacedStockHint({ oldId: '', newId: newStock.id, nonce: Date.now() });
+    playSound('buy', muted);
+
+    if (updated.priceFeedMode === 'yahoo') {
+      setNextPriceFetchInSec(updated.priceFetchIntervalSec);
+      void fetchLivePrices(nextRoster, true);
+    }
+    void fetchMarketNews(nextRoster, {
+      forceRefresh: true,
+      silent: true,
+      forceReplaceCurrent: false,
+    });
+  };
+
   const handleBuy = (stockId: string, shares: number) => {
     setGameState((prev) => {
       if (!prev) return prev;
-      const prevDoneCount = prev.quests.filter((q) => q.completed).length;
       const next = executeBuy(prev, stockId, shares);
       if (next !== prev) {
-        if (next.goalAchieved && !prev.goalAchieved) {
-          playSound('victory', muted);
-        } else {
-          const nextDoneCount = next.quests.filter((q) => q.completed).length;
-          playSound(nextDoneCount > prevDoneCount ? 'quest' : 'buy', muted);
-        }
+        playSound(next.goalAchieved && !prev.goalAchieved ? 'victory' : 'buy', muted);
       }
       return next;
     });
@@ -615,15 +753,15 @@ export default function App() {
   const handleSell = (stockId: string, shares: number) => {
     setGameState((prev) => {
       if (!prev) return prev;
-      const prevDoneCount = prev.quests.filter((q) => q.completed).length;
-      const next = executeSell(prev, stockId, shares, stopLossPctRef.current);
+      const next = executeSell(
+        prev,
+        stockId,
+        shares,
+        stopLossPctRef.current,
+        marketDropThresholdPctRef.current
+      );
       if (next !== prev) {
-        if (next.screen === 'GAME_OVER' && prev.screen !== 'GAME_OVER') {
-          playSound('crash', muted);
-        } else {
-          const nextDoneCount = next.quests.filter((q) => q.completed).length;
-          playSound(nextDoneCount > prevDoneCount ? 'quest' : 'sell', muted);
-        }
+        playSound(next.screen === 'GAME_OVER' && prev.screen !== 'GAME_OVER' ? 'crash' : 'sell', muted);
       }
       return next;
     });
@@ -639,17 +777,6 @@ export default function App() {
 
   const handleUpdateShares = (stockId: string, newShares: number) => {
     setGameState((prev) => (prev ? updateStockShares(prev, stockId, newShares) : prev));
-  };
-
-  const handleActivateSkill = (skillId: SkillId) => {
-    setGameState((prev) => {
-      if (!prev) return prev;
-      const next = activateSkill(prev, skillId);
-      if (next !== prev) {
-        playSound('skill', muted);
-      }
-      return next;
-    });
   };
 
   const handleFinishRealtime = (reason: 'all_stop_loss' | 'manual' = 'manual') => {
@@ -714,14 +841,17 @@ export default function App() {
           onSell={handleSell}
           onUpdateAvgCost={handleUpdateAvgCost}
           onUpdateShares={handleUpdateShares}
-          onActivateSkill={handleActivateSkill}
           onFinishRealtime={handleFinishRealtime}
           onToggleMute={handleToggleMute}
           onReturnHome={handleReturnHome}
           onRestart={() => handleStartGame()}
           onOpenRoster={() => setRosterModalOpen(true)}
+          onOpenReplaceModal={handleOpenReplaceModal}
+          replacedStockHint={replacedStockHint}
           stopLossPct={stopLossPct}
           onChangeStopLossPct={handleChangeStopLossPct}
+          marketDropThresholdPct={marketDropThresholdPct}
+          onChangeMarketDropThresholdPct={handleChangeMarketDropThresholdPct}
           realNewsLoading={realNewsLoading}
           realNewsError={realNewsError}
           onFetchRealNews={handleFetchRealNews}
@@ -746,6 +876,19 @@ export default function App() {
           onDeleteStock={handleDeleteStock}
           onRestoreHiddenCatalog={handleRestoreHiddenCatalog}
           onClose={() => setRosterModalOpen(false)}
+        />
+      )}
+
+      {replaceModalState.open && gameState && (
+        <ReplacementModal
+          flaggedItems={flaggedStopLossEntries}
+          initialTargetId={replaceModalState.targetStockId}
+          activeStockDefinitions={gameState.stockDefinitions}
+          allRegisteredStocks={allRegisteredStocks}
+          stopLossPct={stopLossPct}
+          usdJpyRate={gameState.usdJpyRate}
+          onAddStock={handleAddReplacementStock}
+          onClose={() => setReplaceModalState({ open: false })}
         />
       )}
     </>

@@ -1,6 +1,7 @@
 import { type FormEvent, useEffect, useMemo, useState } from 'react';
 import {
   ArrowDownRight,
+  ArrowLeftRight,
   ArrowUpRight,
   Check,
   Clock,
@@ -9,20 +10,17 @@ import {
   Loader2,
   Newspaper,
   Pencil,
-  Radar,
   RefreshCw,
   RotateCcw,
-  Shield,
-  Sparkles,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import {
+  MARKET_DROP_THRESHOLD_OPTIONS,
   PRICE_INTERVAL_OPTIONS,
   STOP_LOSS_OPTIONS,
   formatElapsedPeriod,
-  getLevelFromXp,
   getLotSize,
 } from '../game/data';
 import { formatSummaryToJa } from '../game/marketTermsJa';
@@ -41,7 +39,6 @@ import {
   GameState,
   PriceFeedMode,
   PriceFetchIntervalSec,
-  SkillId,
 } from '../game/types';
 import { MiniSparkline, PriceChart } from './PriceChart';
 import { SectorEmblem } from './SectorEmblem';
@@ -57,14 +54,17 @@ interface PlayScreenProps {
     options?: { avgCostUsd?: number }
   ) => void;
   onUpdateShares: (stockId: string, newShares: number) => void;
-  onActivateSkill: (skillId: SkillId) => void;
   onFinishRealtime: (reason?: 'all_stop_loss' | 'manual') => void;
   stopLossPct: number;
   onChangeStopLossPct: (pct: number) => void;
+  marketDropThresholdPct: number;
+  onChangeMarketDropThresholdPct: (pct: number) => void;
   onToggleMute: () => void;
   onReturnHome: () => void;
   onRestart: () => void;
   onOpenRoster: () => void;
+  onOpenReplaceModal: (stockId?: string) => void;
+  replacedStockHint?: { oldId: string; newId: string; nonce: number } | null;
   realNewsLoading: boolean;
   realNewsError: string | null;
   onFetchRealNews: () => void;
@@ -77,7 +77,12 @@ interface PlayScreenProps {
 
 const QTY_OPTIONS = [1, 5, 10] as const;
 
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 function formatUsd(value: number): string {
+  if (!Number.isFinite(value)) return '$—';
   return `$${value.toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
@@ -99,9 +104,16 @@ function getEffectiveUsdJpyRate(
   stock: GameState['stocks'][string],
   stateRate: number | null
 ): number {
-  if (stateRate !== null && Number.isFinite(stateRate) && stateRate > 0) return stateRate;
-  if (stock.nativeCurrency === 'USD' && stock.nativePrice && stock.nativePrice > 0) {
-    return stock.price / stock.nativePrice;
+  if (isFiniteNumber(stateRate) && stateRate > 0) return stateRate;
+  if (
+    stock.nativeCurrency === 'USD' &&
+    isFiniteNumber(stock.nativePrice) &&
+    stock.nativePrice > 0 &&
+    isFiniteNumber(stock.price) &&
+    stock.price > 0
+  ) {
+    const implied = stock.price / stock.nativePrice;
+    if (Number.isFinite(implied) && implied > 0) return implied;
   }
   return 150;
 }
@@ -110,9 +122,11 @@ function getDisplayAvgCostUsd(
   stock: GameState['stocks'][string],
   fxRate: number
 ): number | null {
-  if (stock.avgCost <= 0) return null;
-  if (stock.avgCostUsd !== undefined && stock.avgCostUsd > 0) return stock.avgCostUsd;
-  return stock.avgCost / fxRate;
+  if (!isFiniteNumber(stock.avgCost) || stock.avgCost <= 0) return null;
+  if (isFiniteNumber(stock.avgCostUsd) && stock.avgCostUsd > 0) return stock.avgCostUsd;
+  if (!isFiniteNumber(fxRate) || fxRate <= 0) return null;
+  const converted = stock.avgCost / fxRate;
+  return Number.isFinite(converted) && converted > 0 ? converted : null;
 }
 
 export function PlayScreen({
@@ -121,14 +135,17 @@ export function PlayScreen({
   onSell,
   onUpdateAvgCost,
   onUpdateShares,
-  onActivateSkill,
   onFinishRealtime,
   stopLossPct,
   onChangeStopLossPct,
+  marketDropThresholdPct,
+  onChangeMarketDropThresholdPct,
   onToggleMute,
   onReturnHome,
   onRestart,
   onOpenRoster,
+  onOpenReplaceModal,
+  replacedStockHint,
   realNewsLoading,
   realNewsError,
   onFetchRealNews,
@@ -169,8 +186,8 @@ export function PlayScreen({
   const totalReturnPct = portfolioSummary.returnPct;
   const currentMultiple = portfolioSummary.multiple;
   const heldStopLoss = useMemo(
-    () => getHeldStopLossSummary(state, stopLossPct),
-    [state, stopLossPct]
+    () => getHeldStopLossSummary(state, stopLossPct, marketDropThresholdPct),
+    [state, stopLossPct, marketDropThresholdPct]
   );
   const flaggedRatio =
     heldStopLoss.heldCount > 0
@@ -178,7 +195,6 @@ export function PlayScreen({
       : 0;
   const heldSectors = useMemo(() => getHeldSectorCount(state), [state]);
   const diversificationActive = heldSectors >= 3;
-  const levelInfo = useMemo(() => getLevelFromXp(state.xp), [state.xp]);
 
   const selectedDef =
     state.stockDefinitions.find((d) => d.id === selectedId) ?? state.stockDefinitions[0];
@@ -223,23 +239,56 @@ export function PlayScreen({
   const selectedAvgCostUsd = isSelectedUsd
     ? getDisplayAvgCostUsd(selectedStock, selectedFxRate)
     : null;
-  const selectedStopLoss = getStopLossInfo(selectedStock, stopLossPct);
-  const selectedStopLossUsd =
-    selectedStopLoss && isSelectedUsd
-      ? selectedAvgCostUsd !== null
+  const selectedStopLoss = getStopLossInfo(selectedStock, stopLossPct, {
+    def: selectedDef,
+    benchmarks: state.marketBenchmarks,
+    marketDropThresholdPct,
+  });
+  const selectedStopLossUsd = (() => {
+    if (!selectedStopLoss || !isSelectedUsd) return null;
+    const raw =
+      selectedAvgCostUsd !== null
         ? selectedAvgCostUsd * (1 - selectedStopLoss.thresholdPct / 100)
-        : selectedStopLoss.triggerPrice / selectedFxRate
-      : null;
-  const stopLossFlaggedCount = useMemo(
-    () =>
-      stopLossPct <= 0
-        ? 0
-        : state.stockDefinitions.filter((def) => {
-            const st = state.stocks[def.id];
-            return st ? Boolean(getStopLossInfo(st, stopLossPct)?.isTriggered) : false;
-          }).length,
-    [state.stockDefinitions, state.stocks, stopLossPct]
-  );
+        : selectedFxRate > 0
+          ? selectedStopLoss.triggerPrice / selectedFxRate
+          : NaN;
+    return Number.isFinite(raw) ? raw : null;
+  })();
+  const selectedHardStopLossUsd = (() => {
+    if (!selectedStopLoss || !isSelectedUsd) return null;
+    const raw =
+      selectedAvgCostUsd !== null
+        ? selectedAvgCostUsd * (1 - selectedStopLoss.hardThresholdPct / 100)
+        : selectedFxRate > 0
+          ? selectedStopLoss.hardTriggerPrice / selectedFxRate
+          : NaN;
+    return Number.isFinite(raw) ? raw : null;
+  })();
+  const stopLossCounts = useMemo(() => {
+    if (stopLossPct <= 0) return { flagged: 0, marketDrag: 0 };
+    let flagged = 0;
+    let marketDrag = 0;
+    for (const def of state.stockDefinitions) {
+      const st = state.stocks[def.id];
+      if (!st) continue;
+      const info = getStopLossInfo(st, stopLossPct, {
+        def,
+        benchmarks: state.marketBenchmarks,
+        marketDropThresholdPct,
+      });
+      if (info?.isTriggered) flagged++;
+      else if (info?.isMarketDrag) marketDrag++;
+    }
+    return { flagged, marketDrag };
+  }, [
+    state.stockDefinitions,
+    state.stocks,
+    state.marketBenchmarks,
+    stopLossPct,
+    marketDropThresholdPct,
+  ]);
+  const stopLossFlaggedCount = stopLossCounts.flagged;
+  const marketDragCount = stopLossCounts.marketDrag;
 
   useEffect(() => {
     setIsEditingAvgCost(false);
@@ -247,6 +296,13 @@ export function PlayScreen({
     setIsEditingShares(false);
     setSharesError(null);
   }, [selectedDef.id]);
+
+  useEffect(() => {
+    if (!replacedStockHint) return;
+    setSelectedId((prev) =>
+      prev === replacedStockHint.oldId ? replacedStockHint.newId : prev
+    );
+  }, [replacedStockHint]);
 
   const parseAvgCostDraft = (raw: string): number => {
     const cleaned = raw
@@ -380,12 +436,6 @@ export function PlayScreen({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [state.stockDefinitions, selectedDef.id, canBuy, canSell, buyShares, sellShares, onBuy, onSell]);
 
-
-  const skillIcons: Record<SkillId, React.ReactNode> = {
-    scan: <Radar className="w-4 h-4 shrink-0" />,
-    shield: <Shield className="w-4 h-4 shrink-0" />,
-  };
-
   return (
     <div className="min-h-screen bg-[#F5F2EB] text-[#1C1F22] flex flex-col">
       {/* Compact Game Top Bar */}
@@ -448,7 +498,7 @@ export function PlayScreen({
       <main className="flex-1 max-w-[1280px] w-full mx-auto px-4 sm:px-6 py-5 space-y-5">
         {/* Unified Status, Clocks & Portfolio HUD Card */}
         <section
-          aria-label="運用状況・資産・ゲームセット条件"
+          aria-label="運用状況・資産・ゲームセット条件・現在価格設定"
           className={`bg-white border rounded-xl p-4 sm:p-5 space-y-3 ${
             heldStopLoss.allFlagged
               ? 'border-[#B84432]/60'
@@ -458,8 +508,8 @@ export function PlayScreen({
           }`}
         >
           {/* Row 1: Portfolio Valuation (left) + Clocks & Stop-Loss Line (right) */}
-          <div className="flex flex-wrap items-start sm:items-center justify-between gap-4">
-            <div className="space-y-0.5 tabular-nums">
+          <div className="flex flex-wrap items-start lg:items-center justify-between gap-4">
+            <div className="space-y-0.5 min-w-0 tabular-nums">
               <div className="flex items-center gap-2 text-xs text-[#5A6068]">
                 <span className="font-medium">評価額</span>
                 {stopLossPct > 0 && heldStopLoss.flaggedCount > 0 && (
@@ -512,23 +562,47 @@ export function PlayScreen({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-4 sm:gap-5 tabular-nums">
-              <div className="text-right">
+            <div className="flex items-center gap-4 sm:gap-5 shrink-0 tabular-nums">
+              <div className="text-right w-[124px] sm:w-[152px] shrink-0 whitespace-nowrap">
                 <p className="text-[11px] text-[#5A6068] flex items-center justify-end gap-1">
                   <Clock className="w-3.5 h-3.5" />
                   現在時刻
                 </p>
-                <p className="text-2xl sm:text-3xl font-bold font-mono text-[#1C1F22] leading-tight">
-                  {clockLabel}
+                <p
+                  aria-label={`現在時刻 ${clockLabel}`}
+                  className="text-2xl sm:text-3xl font-bold font-mono text-[#1C1F22] leading-tight inline-flex items-baseline justify-end"
+                >
+                  {Array.from(clockLabel).map((ch, idx) => (
+                    <span
+                      key={idx}
+                      className={`inline-block text-center ${
+                        ch === ':' ? 'w-[0.3em]' : 'w-[0.62em]'
+                      }`}
+                    >
+                      {ch}
+                    </span>
+                  ))}
                 </p>
               </div>
-              <div className="text-right pl-4 border-l border-[#E2DCD0]">
+              <div className="text-right pl-4 border-l border-[#E2DCD0] w-[96px] shrink-0 whitespace-nowrap">
                 <p className="text-[11px] text-[#5A6068]">運用時間</p>
-                <p className="text-xl font-bold font-mono text-[#1C1F22] leading-tight">
-                  {formatElapsedPeriod(state.tickCount)}
+                <p
+                  aria-label={`運用時間 ${formatElapsedPeriod(state.tickCount)}`}
+                  className="text-xl font-bold font-mono text-[#1C1F22] leading-tight inline-flex items-baseline justify-end"
+                >
+                  {Array.from(formatElapsedPeriod(state.tickCount)).map((ch, idx) => (
+                    <span
+                      key={idx}
+                      className={`inline-block text-center ${
+                        ch === ':' ? 'w-[0.3em]' : 'w-[0.62em]'
+                      }`}
+                    >
+                      {ch}
+                    </span>
+                  ))}
                 </p>
               </div>
-              <div className="text-right pl-4 border-l border-[#E2DCD0]">
+              <div className="text-right pl-4 border-l border-[#E2DCD0] w-[84px] shrink-0 whitespace-nowrap">
                 <p className="text-[11px] text-[#5A6068]">損切りライン</p>
                 <p
                   className={`text-xl font-bold font-mono leading-tight ${
@@ -568,10 +642,22 @@ export function PlayScreen({
             <div className="flex items-center justify-between text-[11px] text-[#5A6068] tabular-nums">
               <span className="font-medium">
                 {stopLossPct <= 0
-                  ? '損切り判定OFF（全保有銘柄に損切りフラグ点灯でゲームセット）'
+                  ? '損切り判定OFF（全対象銘柄に損切りフラグ点灯でゲームセット）'
                   : heldStopLoss.heldCount === 0
-                    ? '全保有銘柄に損切りフラグ点灯でゲームセット'
+                    ? '保有または取得単価設定済みの全銘柄に損切りフラグ点灯でゲームセット'
                     : `損切りフラグ ${heldStopLoss.flaggedCount} / ${heldStopLoss.heldCount} 銘柄（全点灯でゲームセット）`}
+                {stopLossPct > 0 &&
+                  heldStopLoss.heldCount > 0 &&
+                  heldStopLoss.totalStockCount > heldStopLoss.heldCount && (
+                    <span className="ml-1.5 text-[#5A6068]">
+                      · 対象 {heldStopLoss.heldCount}/{heldStopLoss.totalStockCount}銘柄
+                    </span>
+                  )}
+                {stopLossPct > 0 && heldStopLoss.marketDragCount > 0 && (
+                  <span className="ml-2 font-bold text-[#8F681D]">
+                    · 地合い悪化 {heldStopLoss.marketDragCount}銘柄
+                  </span>
+                )}
               </span>
               <span
                 className={`font-mono font-semibold ${
@@ -581,7 +667,7 @@ export function PlayScreen({
                 {stopLossPct <= 0
                   ? '設定ONで自動判定'
                   : heldStopLoss.heldCount === 0
-                    ? '1銘柄以上保有で開始'
+                    ? '1銘柄以上保有・単価設定で開始'
                     : heldStopLoss.allFlagged
                       ? '条件到達'
                       : `残り ${heldStopLoss.heldCount - heldStopLoss.flaggedCount} 銘柄セーフ`}
@@ -595,60 +681,97 @@ export function PlayScreen({
               className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-[#B84432]/[0.08] border border-[#B84432]/35 text-xs"
             >
               <span className="font-bold text-[#B84432]">
-                全ての保有銘柄（{heldStopLoss.heldCount}銘柄）に損切りフラグが点灯しました。このままゲームセットにできます。
+                判定対象の全銘柄（{heldStopLoss.heldCount}銘柄
+                {heldStopLoss.totalStockCount > heldStopLoss.heldCount
+                  ? ` / 全${heldStopLoss.totalStockCount}銘柄中・未設定の銘柄あり`
+                  : ''}
+                ）に損切りフラグが点灯しました。他銘柄の取得単価を設定するか、入替候補を探す・ゲームセットに進めます。
               </span>
-              <button
-                type="button"
-                onClick={() => onFinishRealtime('all_stop_loss')}
-                className="px-3.5 py-1.5 rounded-lg bg-[#B84432] hover:bg-[#9C3627] text-white font-bold transition-colors whitespace-nowrap shrink-0"
-              >
-                ゲームセット・結果を見る
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onOpenReplaceModal()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#B84432]/40 hover:border-[#B84432] text-[#B84432] font-bold transition-colors whitespace-nowrap"
+                >
+                  <ArrowLeftRight className="w-3.5 h-3.5" />
+                  入替候補を抽出
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onFinishRealtime('all_stop_loss')}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#B84432] hover:bg-[#9C3627] text-white font-bold transition-colors whitespace-nowrap"
+                >
+                  ゲームセット・結果を見る
+                </button>
+              </div>
             </div>
           )}
 
-          {/* Row 3: Compact Secondary Stats Line */}
-          <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 pt-2.5 border-t border-[#EEEAE0] text-xs text-[#5A6068] tabular-nums">
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              <span>
-                売買 <span className="font-mono font-bold text-[#1C1F22]">{state.tradeCount}</span> 回
-              </span>
-              <span className="text-[#D4CEC0]">·</span>
-              <span>
-                分散防御{' '}
-                <span
-                  className={`font-bold ${
-                    diversificationActive ? 'text-[#185B43]' : 'text-[#1C1F22]'
-                  }`}
-                >
-                  {diversificationActive ? '発動中（-22%軽減）' : `${heldSectors}/3 業種`}
+          {/* Row 3: Secondary Stats, Realtime Price Controls & Action Feedback */}
+          <div className="pt-2.5 border-t border-[#EEEAE0] space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-xs text-[#5A6068] tabular-nums">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>
+                  売買 <span className="font-mono font-bold text-[#1C1F22]">{state.tradeCount}</span> 回
                 </span>
-              </span>
-            </div>
-
-            <div className="flex items-center gap-2.5">
-              <span className="font-bold text-[#1C1F22] whitespace-nowrap">
-                Lv.{levelInfo.level} {levelInfo.title}
-              </span>
-              <div className="w-24 sm:w-28 h-1.5 bg-[#ECE7DC] rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-[#A47A29] transition-transform duration-200 origin-left"
-                  style={{ transform: `scaleX(${Math.max(0.04, levelInfo.progressPct / 100)})` }}
-                />
+                <span className="text-[#D4CEC0]">·</span>
+                <span>
+                  分散防御{' '}
+                  <span
+                    className={`font-bold ${
+                      diversificationActive ? 'text-[#185B43]' : 'text-[#1C1F22]'
+                    }`}
+                  >
+                    {diversificationActive ? '発動中（-22%軽減）' : `${heldSectors}/3 業種`}
+                  </span>
+                </span>
               </div>
-              <span className="font-mono text-[11px] whitespace-nowrap">{state.xp} XP</span>
-            </div>
-          </div>
-        </section>
 
-        {/* Realtime Playback, Price Controls & Action Feedback */}
-        {isRealtime ? (
-          <section
-            aria-label="リアルタイム進行・現在価格取得設定・操作通知"
-            className="bg-white border border-[#E2DCD0] rounded-xl px-4 py-3 space-y-2.5"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              {state.priceFeedMode === 'yahoo' ? (
+              {isRealtime && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <label
+                    htmlFor="price-feed-select"
+                    className="text-[#5A6068] font-medium whitespace-nowrap"
+                  >
+                    現在価格：
+                  </label>
+                  <select
+                    id="price-feed-select"
+                    value={`${state.priceFeedMode}_${state.priceFetchIntervalSec}`}
+                    onChange={(e) => {
+                      const opt = PRICE_INTERVAL_OPTIONS.find((o) => o.value === e.target.value);
+                      if (opt) onChangePriceFeed(opt.mode, opt.intervalSec);
+                    }}
+                    className="px-2.5 py-1.5 text-xs font-bold bg-[#FAF8F3] border border-[#D4CEC0] rounded-lg text-[#1C1F22] focus:outline-none focus:border-[#185B43]"
+                  >
+                    {PRICE_INTERVAL_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  {state.priceFeedMode === 'yahoo' && (
+                    <button
+                      type="button"
+                      disabled={livePricesLoading}
+                      onClick={onFetchLivePrices}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold border border-[#254E70]/35 text-[#254E70] hover:border-[#254E70] hover:bg-[#254E70]/[0.06] disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {livePricesLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      {livePricesLoading ? '取得中...' : '今すぐ更新'}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {isRealtime && (
+              state.priceFeedMode === 'yahoo' ? (
                 <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[#5A6068] tabular-nums">
                   <span className="font-bold text-[#254E70]">
                     Yahoo!ファイナンス Japan 実値取得
@@ -681,55 +804,49 @@ export function PlayScreen({
                       </span>
                     </span>
                   )}
+                  {isFiniteNumber(state.marketBenchmarks?.nikkei?.changePct) && (
+                    <span>
+                      · 日経平均{' '}
+                      <span
+                        className={`font-mono font-semibold ${
+                          marketDropThresholdPct > 0 &&
+                          state.marketBenchmarks!.nikkei!.changePct * 100 <= -marketDropThresholdPct
+                            ? 'text-[#8F681D] font-bold'
+                            : state.marketBenchmarks!.nikkei!.changePct >= 0
+                              ? 'text-[#185B43]'
+                              : 'text-[#B84432]'
+                        }`}
+                      >
+                        {(state.marketBenchmarks!.nikkei!.changePct * 100).toFixed(2).replace(/^(?!-)/, '+')}%
+                      </span>
+                    </span>
+                  )}
+                  {isFiniteNumber(state.marketBenchmarks?.sp500?.changePct) && (
+                    <span>
+                      · S&amp;P500{' '}
+                      <span
+                        className={`font-mono font-semibold ${
+                          marketDropThresholdPct > 0 &&
+                          state.marketBenchmarks!.sp500!.changePct * 100 <= -marketDropThresholdPct
+                            ? 'text-[#8F681D] font-bold'
+                            : state.marketBenchmarks!.sp500!.changePct >= 0
+                              ? 'text-[#185B43]'
+                              : 'text-[#B84432]'
+                        }`}
+                      >
+                        {(state.marketBenchmarks!.sp500!.changePct * 100).toFixed(2).replace(/^(?!-)/, '+')}%
+                      </span>
+                    </span>
+                  )}
                 </div>
               ) : (
-                <span className="text-xs font-medium text-[#5A6068]">
+                <p className="text-xs font-medium text-[#5A6068]">
                   擬似相場進行中（1秒＝1秒）
-                </span>
-              )}
+                </p>
+              )
+            )}
 
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <label
-                  htmlFor="price-feed-select"
-                  className="text-[#5A6068] font-medium whitespace-nowrap"
-                >
-                  現在価格：
-                </label>
-                <select
-                  id="price-feed-select"
-                  value={`${state.priceFeedMode}_${state.priceFetchIntervalSec}`}
-                  onChange={(e) => {
-                    const opt = PRICE_INTERVAL_OPTIONS.find((o) => o.value === e.target.value);
-                    if (opt) onChangePriceFeed(opt.mode, opt.intervalSec);
-                  }}
-                  className="px-2.5 py-1.5 text-xs font-bold bg-[#FAF8F3] border border-[#D4CEC0] rounded-lg text-[#1C1F22] focus:outline-none focus:border-[#185B43]"
-                >
-                  {PRICE_INTERVAL_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-
-                {state.priceFeedMode === 'yahoo' && (
-                  <button
-                    type="button"
-                    disabled={livePricesLoading}
-                    onClick={onFetchLivePrices}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold border border-[#254E70]/35 text-[#254E70] hover:border-[#254E70] hover:bg-[#254E70]/[0.06] disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                  >
-                    {livePricesLoading ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <RefreshCw className="w-3.5 h-3.5" />
-                    )}
-                    {livePricesLoading ? '取得中...' : '今すぐ更新'}
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {livePricesError && (
+            {isRealtime && livePricesError && (
               <p role="alert" className="text-xs text-[#B84432] font-medium">
                 {livePricesError}
               </p>
@@ -744,18 +861,8 @@ export function PlayScreen({
                 {state.toastMessage}
               </div>
             )}
-          </section>
-        ) : (
-          state.toastMessage && (
-            <div
-              role="status"
-              aria-live="polite"
-              className="animate-settle text-xs sm:text-sm font-medium text-[#185B43] bg-[#185B43]/[0.07] border border-[#185B43]/20 rounded-lg px-4 py-2.5"
-            >
-              {state.toastMessage}
-            </div>
-          )
-        )}
+          </div>
+        </section>
 
         {/* Main Workspace Split */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -765,9 +872,28 @@ export function PlayScreen({
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-sm font-bold text-[#1C1F22]">銘柄カード（クリックで売買・詳細）</h2>
                 {stopLossFlaggedCount > 0 && (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#B84432]/10 border border-[#B84432]/30 text-[11px] font-bold text-[#B84432] tabular-nums whitespace-nowrap">
+                  <>
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#B84432]/10 border border-[#B84432]/30 text-[11px] font-bold text-[#B84432] tabular-nums whitespace-nowrap">
+                      <Flag className="w-3 h-3" />
+                      損切り対象 {stopLossFlaggedCount}件
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onOpenReplaceModal()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#185B43]/40 bg-[#185B43]/[0.07] hover:bg-[#185B43]/[0.13] text-[11px] font-bold text-[#185B43] transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <ArrowLeftRight className="w-3 h-3" />
+                      入替候補を抽出
+                    </button>
+                  </>
+                )}
+                {marketDragCount > 0 && (
+                  <span
+                    title={`地合い下落（-${marketDropThresholdPct}%以下）のため、最終ライン（設定×1.5）までは地合い悪化表示になります`}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#A47A29]/12 border border-[#A47A29]/35 text-[11px] font-bold text-[#8F681D] tabular-nums whitespace-nowrap"
+                  >
                     <Flag className="w-3 h-3" />
-                    損切り対象 {stopLossFlaggedCount}件
+                    地合い悪化 {marketDragCount}件
                   </span>
                 )}
               </div>
@@ -781,6 +907,24 @@ export function PlayScreen({
                     className="px-2 py-1 text-[11px] font-bold font-mono bg-white border border-[#D4CEC0] rounded-md text-[#1C1F22] focus:outline-none focus:border-[#B84432]"
                   >
                     {STOP_LOSS_OPTIONS.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt === 0 ? 'OFF' : `-${opt}%`}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label
+                  title="日経平均（日本株）またはS&P500（米国株）がこの下げ幅以下なら、損切りライン到達時は「地合い悪化」表示に緩和し、1.5倍ラインで本損切りにします"
+                  className="inline-flex items-center gap-1.5 text-xs text-[#5A6068] whitespace-nowrap"
+                >
+                  <span>地合い下げ幅</span>
+                  <select
+                    value={marketDropThresholdPct}
+                    onChange={(e) => onChangeMarketDropThresholdPct(Number(e.target.value))}
+                    aria-label="地合い悪化と判定する指数下げ幅の設定"
+                    className="px-2 py-1 text-[11px] font-bold font-mono bg-white border border-[#D4CEC0] rounded-md text-[#1C1F22] focus:outline-none focus:border-[#A47A29]"
+                  >
+                    {MARKET_DROP_THRESHOLD_OPTIONS.map((opt) => (
                       <option key={opt} value={opt}>
                         {opt === 0 ? 'OFF' : `-${opt}%`}
                       </option>
@@ -817,8 +961,13 @@ export function PlayScreen({
                 const isUp = s.lastChangePct >= 0;
                 const matchedNews = state.stockNews[def.id] ?? [];
                 const cardNews = matchedNews.slice(0, 2);
-                const cardStopLoss = getStopLossInfo(s, stopLossPct);
+                const cardStopLoss = getStopLossInfo(s, stopLossPct, {
+                  def,
+                  benchmarks: state.marketBenchmarks,
+                  marketDropThresholdPct,
+                });
                 const isStopLossFlagged = Boolean(cardStopLoss?.isTriggered);
+                const isMarketDrag = Boolean(cardStopLoss?.isMarketDrag);
 
                 return (
                   <article
@@ -828,9 +977,13 @@ export function PlayScreen({
                         ? isSelected
                           ? 'border-[#B84432] ring-1 ring-[#B84432]/35'
                           : 'border-[#B84432]/65 ring-1 ring-[#B84432]/15 hover:border-[#B84432]'
-                        : isSelected
-                          ? 'border-[#185B43] ring-1 ring-[#185B43]/25'
-                          : 'border-[#E2DCD0] hover:border-[#BDB4A4]'
+                        : isMarketDrag
+                          ? isSelected
+                            ? 'border-[#A47A29] ring-1 ring-[#A47A29]/35'
+                            : 'border-[#A47A29]/65 ring-1 ring-[#A47A29]/15 hover:border-[#A47A29]'
+                          : isSelected
+                            ? 'border-[#185B43] ring-1 ring-[#185B43]/25'
+                            : 'border-[#E2DCD0] hover:border-[#BDB4A4]'
                     }`}
                   >
                     <button
@@ -851,11 +1004,28 @@ export function PlayScreen({
                         </div>
                         {isStopLossFlagged && cardStopLoss && (
                           <span
-                            title={`取得単価比 ${(cardStopLoss.diffPctFromCost * 100).toFixed(1)}%（損切りライン -${cardStopLoss.thresholdPct}%以下）`}
+                            title={
+                              cardStopLoss.marketDragActive
+                                ? `取得単価比 ${(cardStopLoss.diffPctFromCost * 100).toFixed(1)}%（地合い悪化時の最終ライン -${cardStopLoss.hardThresholdPct}%以下）`
+                                : `取得単価比 ${(cardStopLoss.diffPctFromCost * 100).toFixed(1)}%（損切りライン -${cardStopLoss.thresholdPct}%以下）`
+                            }
                             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#B84432]/10 border border-[#B84432]/35 text-[10px] font-bold text-[#B84432] whitespace-nowrap shrink-0"
                           >
                             <Flag className="w-2.5 h-2.5" />
                             {cardStopLoss.isHeld ? '損切り' : '損切り目安'}
+                          </span>
+                        )}
+                        {!isStopLossFlagged && isMarketDrag && cardStopLoss && (
+                          <span
+                            title={`${cardStopLoss.benchmarkLabel ?? '指数'} ${
+                              isFiniteNumber(cardStopLoss.benchmarkChangePct)
+                                ? `${(cardStopLoss.benchmarkChangePct * 100).toFixed(2)}%`
+                                : ''
+                            } のため地合い悪化扱い（最終損切りライン -${cardStopLoss.hardThresholdPct}%）`}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#A47A29]/12 border border-[#A47A29]/40 text-[10px] font-bold text-[#8F681D] whitespace-nowrap shrink-0"
+                          >
+                            <Flag className="w-2.5 h-2.5" />
+                            地合い悪化
                           </span>
                         )}
                       </div>
@@ -938,17 +1108,20 @@ export function PlayScreen({
                         <span>
                           保有 {s.shares > 0 ? `${s.shares.toLocaleString('ja-JP')}株` : 'なし'}
                         </span>
-                        {s.forecastLow !== undefined && s.forecastHigh !== undefined ? (
-                          <span className="font-mono font-semibold text-[#8F681D]">
-                            予想 {s.forecastLow > 0 ? '+' : ''}
-                            {s.forecastLow}%〜{s.forecastHigh > 0 ? '+' : ''}
-                            {s.forecastHigh}%
-                          </span>
-                        ) : (
-                          <span>{def.sectorLabel}</span>
-                        )}
+                        <span>{def.sectorLabel}</span>
                       </div>
                     </button>
+
+                    {isStopLossFlagged && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenReplaceModal(def.id)}
+                        className="w-full border-t border-[#B84432]/25 bg-[#B84432]/[0.05] hover:bg-[#B84432]/[0.1] px-3.5 py-2 flex items-center justify-center gap-1.5 text-[11px] font-bold text-[#B84432] transition-colors"
+                      >
+                        <ArrowLeftRight className="w-3.5 h-3.5" />
+                        この損切り株の代わりを抽出
+                      </button>
+                    )}
 
                     {cardNews.length > 0 && (
                       <div className="border-t border-[#E6E0D3] bg-[#FAF8F3] px-3.5 py-2.5 space-y-2">
@@ -1037,6 +1210,12 @@ export function PlayScreen({
                         {selectedStopLoss.isHeld ? '損切り対象' : '損切り目安割れ'}
                       </span>
                     )}
+                    {!selectedStopLoss?.isTriggered && selectedStopLoss?.isMarketDrag && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#A47A29]/12 border border-[#A47A29]/40 text-[11px] font-bold text-[#8F681D] whitespace-nowrap shrink-0">
+                        <Flag className="w-3 h-3" />
+                        地合い悪化
+                      </span>
+                    )}
                   </h2>
                 </div>
               </div>
@@ -1080,9 +1259,27 @@ export function PlayScreen({
               history={selectedStock.history}
               avgCost={selectedStock.avgCost}
               avgCostUsd={selectedAvgCostUsd}
-              stopLossPrice={selectedStopLoss?.triggerPrice ?? null}
-              stopLossPct={selectedStopLoss?.thresholdPct}
-              stopLossUsd={selectedStopLossUsd}
+              stopLossPrice={
+                selectedStopLoss
+                  ? selectedStopLoss.marketDragActive
+                    ? selectedStopLoss.hardTriggerPrice
+                    : selectedStopLoss.triggerPrice
+                  : null
+              }
+              stopLossPct={
+                selectedStopLoss
+                  ? selectedStopLoss.marketDragActive
+                    ? selectedStopLoss.hardThresholdPct
+                    : selectedStopLoss.thresholdPct
+                  : undefined
+              }
+              stopLossUsd={
+                selectedStopLoss
+                  ? selectedStopLoss.marketDragActive
+                    ? selectedHardStopLossUsd
+                    : selectedStopLossUsd
+                  : null
+              }
               basePrice={selectedDef.basePrice}
               stockName={selectedDef.name}
               isRealtime={isRealtime}
@@ -1265,8 +1462,34 @@ export function PlayScreen({
                           {(selectedStopLoss.diffPctFromCost * 100).toFixed(1)}%）
                         </span>
                         <span className="font-mono font-semibold">
-                          ライン {formatYen(selectedStopLoss.triggerPrice)}
-                          {selectedStopLossUsd !== null && ` (${formatUsd(selectedStopLossUsd)})`}
+                          {selectedStopLoss.marketDragActive
+                            ? `最終ライン -${selectedStopLoss.hardThresholdPct}% = ${formatYen(selectedStopLoss.hardTriggerPrice)}`
+                            : `ライン ${formatYen(selectedStopLoss.triggerPrice)}`}
+                          {(selectedStopLoss.marketDragActive
+                            ? selectedHardStopLossUsd
+                            : selectedStopLossUsd) !== null &&
+                            ` (${formatUsd(
+                              (selectedStopLoss.marketDragActive
+                                ? selectedHardStopLossUsd
+                                : selectedStopLossUsd)!
+                            )})`}
+                        </span>
+                      </div>
+                    ) : selectedStopLoss.isMarketDrag ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-[#A47A29]/12 border border-[#A47A29]/40 px-2.5 py-1.5 text-[11px] text-[#8F681D]">
+                        <span className="inline-flex items-center gap-1 font-bold">
+                          <Flag className="w-3 h-3 shrink-0" />
+                          地合い悪化・連れ安
+                          {selectedStopLoss.benchmarkLabel &&
+                          isFiniteNumber(selectedStopLoss.benchmarkChangePct)
+                            ? `（${selectedStopLoss.benchmarkLabel} ${(selectedStopLoss.benchmarkChangePct * 100).toFixed(2)}%）`
+                            : ''}
+                        </span>
+                        <span className="font-mono font-semibold">
+                          最終 -{selectedStopLoss.hardThresholdPct}% ={' '}
+                          {formatYen(selectedStopLoss.hardTriggerPrice)}
+                          {selectedHardStopLossUsd !== null &&
+                            ` (${formatUsd(selectedHardStopLossUsd)})`}
                         </span>
                       </div>
                     ) : (
@@ -1274,6 +1497,11 @@ export function PlayScreen({
                         損切りライン（-{selectedStopLoss.thresholdPct}%）：
                         {formatYen(selectedStopLoss.triggerPrice)}
                         {selectedStopLossUsd !== null && ` (${formatUsd(selectedStopLossUsd)})`}
+                        {selectedStopLoss.marketDragActive && (
+                          <span className="ml-1.5 text-[#8F681D] font-bold">
+                            （地合い悪化中・最終 -{selectedStopLoss.hardThresholdPct}%）
+                          </span>
+                        )}
                       </p>
                     ))}
                 </div>
@@ -1749,110 +1977,6 @@ export function PlayScreen({
             </div>
           </aside>
         </div>
-
-        {/* Bottom Row: Skills & Quests */}
-        <section className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* Tactical Skills */}
-          <div className="lg:col-span-6 bg-white border border-[#E2DCD0] rounded-xl p-5">
-            <div className="flex items-center justify-between mb-3.5">
-              <h2 className="text-sm font-bold text-[#1C1F22]">戦術スキル</h2>
-              <span className="text-xs text-[#5A6068]">時間経過で再チャージ</span>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {(['scan', 'shield'] as SkillId[]).map((skillId) => {
-                const skill = state.skills[skillId];
-                const isActive = skill.activeTicksLeft > 0;
-                const onCooldown = skill.cooldownTicksLeft > 0;
-                const disabled = isActive || onCooldown;
-
-                const statusLabel = isActive
-                  ? `残${skill.activeTicksLeft}秒`
-                  : onCooldown
-                    ? `回復 ${skill.cooldownTicksLeft}秒`
-                    : '準備完了';
-
-                return (
-                  <button
-                    key={skillId}
-                    type="button"
-                    disabled={disabled}
-                    onClick={() => onActivateSkill(skillId)}
-                    className={`text-left p-3.5 rounded-lg border transition-colors ${
-                      isActive
-                        ? 'border-[#A47A29] bg-[#A47A29]/[0.08]'
-                        : !onCooldown
-                          ? 'border-[#E2DCD0] bg-[#FAF8F3] hover:border-[#185B43]'
-                          : 'border-[#EEEAE0] bg-[#F5F2EB] opacity-60 cursor-not-allowed'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-1 mb-1.5 text-[#1C1F22]">
-                      <span className="flex items-center gap-1.5 text-xs font-bold whitespace-nowrap">
-                        {skillIcons[skillId]}
-                        {skill.name}
-                      </span>
-                      <span className="text-[11px] font-mono tabular-nums text-[#5A6068]">
-                        {statusLabel}
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-[#5A6068] leading-snug">{skill.shortDesc}</p>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Quests Tracker */}
-          <div className="lg:col-span-6 bg-white border border-[#E2DCD0] rounded-xl p-5">
-            <div className="flex items-center justify-between mb-3.5">
-              <h2 className="text-sm font-bold text-[#1C1F22]">投資クエスト（達成でボーナス）</h2>
-              <span className="text-xs font-mono tabular-nums text-[#5A6068]">
-                達成 {state.quests.filter((q) => q.completed).length} / {state.quests.length}
-              </span>
-            </div>
-
-            <div className="space-y-2.5">
-              {state.quests.map((q) => (
-                <div
-                  key={q.id}
-                  className={`flex items-center justify-between gap-3 p-3 rounded-lg border ${
-                    q.completed
-                      ? 'border-[#185B43]/30 bg-[#185B43]/[0.05]'
-                      : 'border-[#EEEAE0] bg-[#FAF8F3]'
-                  }`}
-                >
-                  <div className="flex items-start gap-2.5 min-w-0">
-                    <div
-                      className={`mt-0.5 w-4 h-4 rounded-full flex items-center justify-center shrink-0 ${
-                        q.completed ? 'bg-[#185B43] text-white' : 'border border-[#C6BEB0]'
-                      }`}
-                      aria-hidden="true"
-                    >
-                      {q.completed && <Check className="w-2.5 h-2.5" />}
-                    </div>
-                    <div className="min-w-0">
-                      <p className="text-xs font-bold text-[#1C1F22] truncate">{q.title}</p>
-                      <p className="text-[11px] text-[#5A6068] truncate">{q.conditionLabel}</p>
-                    </div>
-                  </div>
-                  <div className="text-right shrink-0 tabular-nums">
-                    <p
-                      className={`text-[11px] font-mono font-semibold ${
-                        q.completed ? 'text-[#185B43]' : 'text-[#5A6068]'
-                      }`}
-                    >
-                      {q.completed ? '達成' : q.progressText}
-                    </p>
-                    <p className="text-[11px] text-[#A47A29] flex items-center justify-end gap-0.5">
-                      <Sparkles className="w-3 h-3" />
-                      +{formatYen(q.cashBonus)}
-                    </p>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </section>
       </main>
     </div>
   );

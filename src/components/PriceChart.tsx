@@ -14,7 +14,9 @@ export function MiniSparkline({
   const width = 100;
   const stroke = isPositive ? '#185B43' : '#B84432';
 
-  if (history.length < 2) {
+  const safeHistory = history.filter((v) => typeof v === 'number' && Number.isFinite(v));
+
+  if (safeHistory.length < 2) {
     return (
       <svg viewBox={`0 0 ${width} ${height}`} className="w-full" style={{ height }} aria-hidden="true">
         <line
@@ -30,7 +32,8 @@ export function MiniSparkline({
     );
   }
 
-  const vals = breakEvenPrice && breakEvenPrice > 0 ? [...history, breakEvenPrice] : history;
+  const hasBreakEven = typeof breakEvenPrice === 'number' && Number.isFinite(breakEvenPrice) && breakEvenPrice > 0;
+  const vals = hasBreakEven ? [...safeHistory, breakEvenPrice] : safeHistory;
   const min = Math.min(...vals);
   const max = Math.max(...vals);
   const span = Math.max(1, max - min);
@@ -38,14 +41,14 @@ export function MiniSparkline({
 
   const toY = (val: number) => height - pad - ((val - min) / span) * (height - pad * 2);
 
-  const points = history.map((val, idx) => {
-    const x = (idx / (history.length - 1)) * width;
+  const points = safeHistory.map((val, idx) => {
+    const x = (idx / (safeHistory.length - 1)) * width;
     const y = toY(val);
     return `${x.toFixed(1)},${y.toFixed(1)}`;
   });
 
   const lastPoint = points[points.length - 1].split(',');
-  const beY = breakEvenPrice && breakEvenPrice > 0 ? toY(breakEvenPrice) : null;
+  const beY = hasBreakEven ? toY(breakEvenPrice) : null;
 
   return (
     <svg viewBox={`0 0 ${width} ${height}`} className="w-full" style={{ height }} aria-hidden="true">
@@ -107,12 +110,15 @@ export function PriceChart({
   const plotW = width - padLeft - padRight;
   const plotH = height - padTop - padBottom;
 
-  const hasPosition = avgCost > 0;
-  const hasStopLoss = hasPosition && stopLossPrice != null && stopLossPrice > 0;
+  const safeHistory = history.filter((v) => typeof v === 'number' && Number.isFinite(v));
+  const safeBasePrice = Number.isFinite(basePrice) && basePrice > 0 ? basePrice : 1;
+  const hasPosition = Number.isFinite(avgCost) && avgCost > 0;
+  const hasStopLoss =
+    hasPosition && stopLossPrice != null && Number.isFinite(stopLossPrice) && stopLossPrice > 0;
 
   const refValues = [
-    ...history,
-    basePrice,
+    ...safeHistory,
+    safeBasePrice,
     ...(hasPosition ? [avgCost] : []),
     ...(hasStopLoss ? [stopLossPrice] : []),
   ];
@@ -125,26 +131,26 @@ export function PriceChart({
   const span = Math.max(1, maxVal - minVal);
 
   const toX = (idx: number) =>
-    history.length <= 1 ? padLeft + plotW / 2 : padLeft + (idx / (history.length - 1)) * plotW;
+    safeHistory.length <= 1 ? padLeft + plotW / 2 : padLeft + (idx / (safeHistory.length - 1)) * plotW;
   const toY = (val: number) => padTop + plotH - ((val - minVal) / span) * plotH;
 
-  const lastPrice = history[history.length - 1];
-  const isUp = hasPosition ? lastPrice >= avgCost : lastPrice >= basePrice;
+  const lastPrice = safeHistory[safeHistory.length - 1] ?? safeBasePrice;
+  const isUp = hasPosition ? lastPrice >= avgCost : lastPrice >= safeBasePrice;
   const lineColor = isUp ? '#185B43' : '#B84432';
   const fillId = `price-fill-${isUp ? 'up' : 'down'}`;
 
-  const polylinePts = history.map((v, i) => `${toX(i).toFixed(1)},${toY(v).toFixed(1)}`).join(' ');
+  const polylinePts = safeHistory.map((v, i) => `${toX(i).toFixed(1)},${toY(v).toFixed(1)}`).join(' ');
   const areaPath =
-    history.length >= 2
-      ? `M ${toX(0).toFixed(1)},${(padTop + plotH).toFixed(1)} L ${history
+    safeHistory.length >= 2
+      ? `M ${toX(0).toFixed(1)},${(padTop + plotH).toFixed(1)} L ${safeHistory
           .map((v, i) => `${toX(i).toFixed(1)},${toY(v).toFixed(1)}`)
-          .join(' L ')} L ${toX(history.length - 1).toFixed(1)},${(padTop + plotH).toFixed(1)} Z`
+          .join(' L ')} L ${toX(safeHistory.length - 1).toFixed(1)},${(padTop + plotH).toFixed(1)} Z`
       : '';
 
   const gridLevels = [minVal + span * 0.1, minVal + span * 0.5, minVal + span * 0.9];
-  const startSec = Math.max(0, totalTicks - history.length + 1);
+  const startSec = Math.max(0, totalTicks - safeHistory.length + 1);
   const xStartLabel = isRealtime ? `${startSec}秒` : 'T1';
-  const xEndLabel = isRealtime ? `${totalTicks}秒` : `T${history.length}`;
+  const xEndLabel = isRealtime ? `${totalTicks}秒` : `T${safeHistory.length}`;
 
   const breakEvenY = hasPosition ? toY(avgCost) : null;
   const stopLossY = hasStopLoss ? toY(stopLossPrice) : null;
@@ -285,23 +291,23 @@ export function PriceChart({
           </g>
         )}
 
-        {history.length === 1 && (
+        {safeHistory.length === 1 && (
           <>
             <line
               x1={padLeft}
-              y1={toY(history[0])}
+              y1={toY(safeHistory[0])}
               x2={width - padRight}
-              y2={toY(history[0])}
+              y2={toY(safeHistory[0])}
               stroke={lineColor}
               strokeWidth="1.5"
               strokeDasharray="4 4"
               strokeOpacity="0.5"
             />
-            <circle cx={toX(0)} cy={toY(history[0])} r="4.5" fill={lineColor} />
+            <circle cx={toX(0)} cy={toY(safeHistory[0])} r="4.5" fill={lineColor} />
           </>
         )}
 
-        {history.length >= 2 && (
+        {safeHistory.length >= 2 && (
           <>
             <path d={areaPath} fill={`url(#${fillId})`} />
             <polyline
@@ -312,13 +318,13 @@ export function PriceChart({
               strokeLinejoin="round"
               points={polylinePts}
             />
-            {history.map((v, i) => (
+            {safeHistory.map((v, i) => (
               <circle
                 key={i}
                 cx={toX(i)}
                 cy={toY(v)}
-                r={i === history.length - 1 ? 4.4 : history.length > 20 ? 0 : 2.5}
-                fill={i === history.length - 1 ? lineColor : '#FFFFFF'}
+                r={i === safeHistory.length - 1 ? 4.4 : safeHistory.length > 20 ? 0 : 2.5}
+                fill={i === safeHistory.length - 1 ? lineColor : '#FFFFFF'}
                 stroke={lineColor}
                 strokeWidth="2"
               />
@@ -329,7 +335,7 @@ export function PriceChart({
         <text x={padLeft} y={height - 6} className="fill-[#6B717A] text-[10px] font-mono">
           {xStartLabel}
         </text>
-        {history.length > 1 && (
+        {safeHistory.length > 1 && (
           <text
             x={width - padRight}
             y={height - 6}

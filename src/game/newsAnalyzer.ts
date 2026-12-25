@@ -158,14 +158,96 @@ const STOCK_ALIAS_MAP: Record<string, string[]> = {
   gold: ['純金', '金価格', '金先物', 'ゴールド'],
 };
 
+const CORPORATE_SUFFIX_RE =
+  /(?:,?\s*\b(?:co\.?,?\s*ltd\.?|corp\.?|corporation|inc\.?|incorporated|holdings|holding|group|ltd\.?|llc|plc|gmbh|k\.?k\.?|kabushiki\s*kaisha)\b\.?|[（(]株[）)]|株式会社|ホールディングス株式会社)/gi;
+
+function toFullWidthAscii(text: string): string {
+  return text.replace(/[A-Za-z0-9]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) + 0xfee0)
+  );
+}
+
+function cleanCompanyNameForSearch(rawName: string): string {
+  const withoutParens = rawName.replace(/[（(].*?[）)]/g, ' ');
+  const withoutSuffix = withoutParens
+    .replace(CORPORATE_SUFFIX_RE, ' ')
+    .replace(/[,./]+$/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return withoutSuffix || rawName.trim();
+}
+
+function extractJapaneseTseCode(rawTicker: string): string {
+  const cleaned = rawTicker.trim().toUpperCase().replace(/\.T$/i, '');
+  if (/^[0-9]{4}$/.test(cleaned) || /^[0-9]{3}[A-Z]$/.test(cleaned)) {
+    return cleaned;
+  }
+  return '';
+}
+
+export function getStockMatchTerms(stock: StockMatchTarget): string[] {
+  const terms = new Set<string>();
+  const add = (value: string) => {
+    const normalized = value.normalize('NFKC').trim().toLowerCase();
+    if (normalized.length >= 2) terms.add(normalized);
+  };
+
+  const aliases = STOCK_ALIAS_MAP[stock.id];
+  if (aliases) {
+    aliases.forEach(add);
+  }
+
+  const baseName = cleanCompanyNameForSearch(stock.name);
+  add(stock.name);
+  add(baseName);
+
+  const jpCode = extractJapaneseTseCode(stock.ticker);
+  if (jpCode) {
+    add(jpCode);
+  } else {
+    const trimmedTicker = stock.ticker.trim().toUpperCase();
+    if (/^[A-Z]{2,6}$/.test(trimmedTicker)) {
+      add(trimmedTicker);
+    }
+  }
+
+  return Array.from(terms);
+}
+
 export function buildStockSearchQuery(stock: StockMatchTarget): string {
   const mapped = STOCK_QUERY_MAP[stock.id];
   if (mapped) return mapped;
-  const baseName = stock.name.replace(/[（(].*?[）)]/g, '').trim() || stock.name.trim();
-  if (/^[A-Z]{2,5}$/.test(stock.ticker.trim())) {
-    return `${baseName} OR ${stock.ticker.trim()}`;
+
+  const baseName = cleanCompanyNameForSearch(stock.name);
+  const jpCode = extractJapaneseTseCode(stock.ticker);
+  const trimmedTicker = stock.ticker.trim().toUpperCase();
+
+  const clauses: string[] = [];
+  const pushUnique = (clause: string) => {
+    if (clause && !clauses.includes(clause)) clauses.push(clause);
+  };
+
+  if (jpCode) {
+    if (baseName) {
+      pushUnique(`"${baseName}"`);
+      if (/^[A-Za-z0-9\s\-&]+$/.test(baseName)) {
+        const upper = baseName.toUpperCase();
+        if (upper !== baseName) pushUnique(`"${upper}"`);
+        const fullWidth = toFullWidthAscii(upper);
+        if (fullWidth !== upper) pushUnique(`"${fullWidth}"`);
+      }
+    }
+    pushUnique(`"${jpCode}"`);
+    return clauses.join(' OR ');
   }
-  return `${baseName} 株`;
+
+  if (/^[A-Z]{2,6}$/.test(trimmedTicker)) {
+    if (baseName) pushUnique(`"${baseName}"`);
+    pushUnique(trimmedTicker);
+    return clauses.join(' OR ');
+  }
+
+  return `"${baseName}" 株`;
 }
 
 export function matchStocksInText(

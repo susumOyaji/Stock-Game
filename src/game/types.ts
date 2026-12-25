@@ -12,8 +12,6 @@ export type Difficulty = 'beginner' | 'standard' | 'hard';
 
 export type SectorId = 'tech' | 'energy' | 'food' | 'bio' | 'infra' | 'finance';
 
-export type SkillId = 'scan' | 'shield';
-
 export interface StockDefinition {
   id: string;
   ticker: string;
@@ -82,6 +80,19 @@ export interface LivePriceQuote {
   updatedAt: string;
 }
 
+export interface MarketBenchmarkQuote {
+  symbol: string;
+  label: string;
+  price: number;
+  changePct: number; // decimal e.g. -0.024 = -2.4%
+  updatedAt: string;
+}
+
+export interface MarketBenchmarks {
+  nikkei?: MarketBenchmarkQuote;
+  sp500?: MarketBenchmarkQuote;
+}
+
 export interface StockState {
   id: string;
   price: number;
@@ -91,9 +102,6 @@ export interface StockState {
   avgCost: number;
   avgCostUsd?: number;
   lastChangePct: number;
-  forecastLow?: number;
-  forecastHigh?: number;
-  forecastTrend?: 'up' | 'down' | 'flat';
   nativePrice?: number;
   nativeCurrency?: string;
   marketChangePct?: number;
@@ -110,27 +118,6 @@ export interface TradeLogEntry {
   shares: number;
   price: number;
   realizedProfit?: number;
-}
-
-export interface Quest {
-  id: string;
-  title: string;
-  conditionLabel: string;
-  xpReward: number;
-  cashBonus: number;
-  completed: boolean;
-  progressText: string;
-}
-
-export interface SkillState {
-  id: SkillId;
-  name: string;
-  shortDesc: string;
-  usesLeft: number;
-  activeThisTurn: boolean;
-  activeTicksLeft: number;
-  cooldownTicksLeft: number;
-  cooldownDuration: number;
 }
 
 export interface TurnSummaryData {
@@ -151,9 +138,6 @@ export interface TurnSummaryData {
   totalValueDelta: number;
   diversificationBonusActive: boolean;
   shieldSavedAmount: number;
-  xpGained: number;
-  completedQuests: string[];
-  leveledUpTo?: number;
 }
 
 export interface SavedHighScore {
@@ -182,14 +166,13 @@ export interface GameState {
   priceFetchIntervalSec: PriceFetchIntervalSec;
   lastPricesFetchedAt: string | null;
   usdJpyRate: number | null;
+  marketBenchmarks?: MarketBenchmarks | null;
   cash: number;
   initialCash: number;
   targetAssets: number;
   goalAchieved: boolean;
   goalAchievedAtTicks: number | null;
   gameOverReason?: 'all_stop_loss' | 'manual' | null;
-  xp: number;
-  level: number;
   stockDefinitions: StockDefinition[];
   stocks: Record<string, StockState>;
   currentEvent: MarketEvent;
@@ -198,8 +181,6 @@ export interface GameState {
   realNewsSources: GroundedSource[];
   realNewsFetchedAt: string | null;
   stockNews: Record<string, StockNewsItem[]>;
-  skills: Record<SkillId, SkillState>;
-  quests: Quest[];
   tradeLog: TradeLogEntry[];
   assetHistory: number[];
   benchmarkHistory: number[];

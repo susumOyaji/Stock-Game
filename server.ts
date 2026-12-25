@@ -7,6 +7,7 @@ import { GoogleGenAI } from '@google/genai';
 import {
   analyzeHeadlineToEvent,
   buildStockSearchQuery,
+  getStockMatchTerms,
   type StockMatchTarget,
 } from './src/game/newsAnalyzer.ts';
 import {
@@ -429,7 +430,57 @@ async function startServer() {
       const sym = mapStockToYahooJpSymbol(t.id, t.ticker);
       return sym ? !sym.endsWith('.T') && !/^[0-9]{7}[A-Z0-9]$/.test(sym) : false;
     });
-    const usdJpyRate = needsFx ? await fetchUsdJpyRate(forceRefresh) : usdJpyCache?.rate ?? null;
+    const fetchBenchmarks = async () => {
+      const fetchOne = async (sym: string, label: string) => {
+        const cacheKey = `benchmark:${sym}`;
+        const cached = liveQuoteCache.get(cacheKey);
+        if (!forceRefresh && cached && Date.now() - cached.timestamp < 30_000) {
+          return {
+            symbol: sym,
+            label,
+            price: cached.data.nativePrice,
+            changePct: cached.data.changePct,
+            updatedAt: cached.data.updatedAt,
+          };
+        }
+        const q = await fetchYahooChartQuote(sym);
+        if (!q || typeof q.changePct !== 'number') return null;
+        liveQuoteCache.set(cacheKey, {
+          timestamp: Date.now(),
+          data: {
+            symbol: sym,
+            priceJpy: q.nativePrice,
+            nativePrice: q.nativePrice,
+            currency: q.currency,
+            changeValue: q.changeValue,
+            changePct: q.changePct,
+            source: q.source,
+            sourceUrl: q.sourceUrl,
+            updatedAt: nowIso,
+          },
+        });
+        return {
+          symbol: sym,
+          label,
+          price: Number(q.nativePrice.toFixed(2)),
+          changePct: q.changePct,
+          updatedAt: nowIso,
+        };
+      };
+      const [nikkei, sp500] = await Promise.all([
+        fetchOne('^N225', '日経平均'),
+        fetchOne('^GSPC', 'S&P500'),
+      ]);
+      return {
+        nikkei: nikkei ?? undefined,
+        sp500: sp500 ?? undefined,
+      };
+    };
+
+    const [usdJpyRate, benchmarks] = await Promise.all([
+      needsFx ? fetchUsdJpyRate(forceRefresh) : Promise.resolve(usdJpyCache?.rate ?? null),
+      fetchBenchmarks(),
+    ]);
 
     const quotes: LivePriceQuote[] = [];
     const errors: string[] = [];
@@ -505,6 +556,7 @@ async function startServer() {
     res.json({
       fetchedAt: nowIso,
       usdJpyRate: usdJpyRate !== null ? Number(usdJpyRate.toFixed(2)) : null,
+      benchmarks,
       quotes,
       errors,
     });
@@ -652,6 +704,7 @@ async function startServer() {
 
   type DiscoverMarket = 'all' | 'jp' | 'us';
   type DiscoverStyle = 'growth' | 'dividend' | 'value' | 'momentum';
+  type ReplacePolicy = 'near_budget' | 'same_sector' | 'diversify' | 'defensive' | 'momentum';
 
   interface DiscoveredStockItem {
     ticker: string;
@@ -660,6 +713,22 @@ async function startServer() {
     sector: SectorId;
     risk: 'low' | 'mid' | 'high';
     reason: string;
+    nativePrice?: number;
+    nativeCurrency?: string;
+    dailyChangePct?: number;
+    suggestedShares?: number;
+    suggestedCostJpy?: number;
+    budgetDiffJpy?: number;
+  }
+
+  interface LiveDiscoverOptions {
+    targetSector?: SectorId;
+    excludeSector?: SectorId;
+    preferLowRisk?: boolean;
+    reasonPrefix?: string;
+    budgetJpy?: number;
+    usdJpyRate?: number;
+    budgetMode?: boolean;
   }
 
   const VALID_SECTORS: ReadonlySet<string> = new Set([
@@ -672,6 +741,40 @@ async function startServer() {
   ]);
   const VALID_RISKS: ReadonlySet<string> = new Set(['low', 'mid', 'high']);
   const VALID_MARKETS: ReadonlySet<string> = new Set(['日本株', '米国株', '米国ETF']);
+  const VALID_REPLACE_POLICIES: ReadonlySet<string> = new Set([
+    'near_budget',
+    'same_sector',
+    'diversify',
+    'defensive',
+    'momentum',
+  ]);
+
+  const SECTOR_JP_LABEL: Record<SectorId, string> = {
+    tech: 'テクノロジー・AI',
+    finance: '金融・銀行',
+    infra: '自動車・インフラ',
+    food: '食品・エンタメ',
+    energy: '商社・資源・金',
+    bio: '製薬・ヘルスケア',
+  };
+
+  const SECTOR_JP_SEARCH_QUERY: Record<SectorId, string> = {
+    tech: '半導体 AI ソフトウェア',
+    finance: '銀行 金融 保険',
+    infra: '自動車 機械 インフラ',
+    food: '食品 小売 エンタメ',
+    energy: '総合商社 エネルギー 資源',
+    bio: '製薬 医療 ヘルスケア',
+  };
+
+  const SECTOR_US_SEARCH_QUERY: Record<SectorId, string> = {
+    tech: 'semiconductor software AI',
+    finance: 'bank financial insurance',
+    infra: 'industrial aerospace infrastructure',
+    food: 'consumer staples food retail',
+    energy: 'energy oil mining',
+    bio: 'healthcare pharma biotech',
+  };
 
   const MARKET_LABEL_PROMPT: Record<DiscoverMarket, string> = {
     all: '日本株・米国株・米国ETFをバランスよく',
@@ -685,6 +788,89 @@ async function startServer() {
     value: '割安感があり財務基盤が安定している',
     momentum: '直近の好決算・材料・テーマ性で注目されている',
   };
+
+  const REPLACE_POLICY_PROMPT: Record<ReplacePolicy, string> = {
+    near_budget: '売却予定金額に近い購入額（日本株は100株単位、米国株・ETFは1株単位）で買える業績堅調・流動性の高い候補',
+    same_sector: '同じ業種・セクター内で業績・トレンドがより堅調な乗換候補',
+    diversify: '損切り銘柄とは異なる業種・セクターでリスク分散できる候補',
+    defensive: '配当・財務安定性・ディフェンシブ性に優れ下値抵抗力が期待できる候補',
+    momentum: '直近の好決算・資金流入・上昇モメンタムが強い入れ替え候補',
+  };
+
+  function computeBudgetMatch(
+    item: DiscoveredStockItem,
+    budgetJpy: number,
+    usdJpyRate: number
+  ): {
+    suggestedShares: number;
+    suggestedCostJpy: number;
+    budgetDiffJpy: number;
+    score: number;
+  } | null {
+    if (!Number.isFinite(budgetJpy) || budgetJpy <= 0) return null;
+    if (
+      typeof item.nativePrice !== 'number' ||
+      !Number.isFinite(item.nativePrice) ||
+      item.nativePrice <= 0
+    ) {
+      return null;
+    }
+    const isUsd = item.nativeCurrency === 'USD';
+    const unitPriceJpy = isUsd ? item.nativePrice * usdJpyRate : item.nativePrice;
+    if (!Number.isFinite(unitPriceJpy) || unitPriceJpy <= 0) return null;
+
+    const isJpLot = item.marketLabel === '日本株';
+    const lotSize = isJpLot ? 100 : 1;
+    const lotCostJpy = unitPriceJpy * lotSize;
+
+    const floorLots = Math.floor(budgetJpy / lotCostJpy);
+    const ceilLots = Math.max(1, Math.ceil(budgetJpy / lotCostJpy));
+    let bestLots = ceilLots;
+    if (floorLots >= 1) {
+      const floorCost = floorLots * lotCostJpy;
+      const ceilCost = ceilLots * lotCostJpy;
+      const floorDiff = Math.abs(budgetJpy - floorCost);
+      const ceilDiff = Math.abs(ceilCost - budgetJpy);
+      bestLots = ceilDiff < floorDiff * 0.72 ? ceilLots : floorLots;
+    }
+
+    const suggestedShares = bestLots * lotSize;
+    const suggestedCostJpy = Math.round(suggestedShares * unitPriceJpy);
+    const budgetDiffJpy = suggestedCostJpy - Math.round(budgetJpy);
+    const diffRatio = Math.abs(budgetDiffJpy) / budgetJpy;
+
+    let score = diffRatio;
+    if (budgetDiffJpy > budgetJpy * 0.08) score += 0.2;
+    if (isJpLot && item.nativePrice < 100 && budgetJpy >= 15000) score += 0.6;
+    if (isJpLot && bestLots > 5) score += 0.08;
+    if (isJpLot && bestLots > 1) score += 0.012 * Math.min(bestLots - 1, 5);
+    if (!isJpLot && unitPriceJpy > budgetJpy * 1.15) score += 0.5;
+
+    return { suggestedShares, suggestedCostJpy, budgetDiffJpy, score };
+  }
+
+  function applyBudgetScoring(
+    items: DiscoveredStockItem[],
+    budgetJpy: number,
+    usdJpyRate: number,
+    limit: number
+  ): DiscoveredStockItem[] {
+    const scored = items.map((item) => {
+      const match = computeBudgetMatch(item, budgetJpy, usdJpyRate);
+      if (!match) return { item, score: 99 };
+      return {
+        item: {
+          ...item,
+          suggestedShares: match.suggestedShares,
+          suggestedCostJpy: match.suggestedCostJpy,
+          budgetDiffJpy: match.budgetDiffJpy,
+        },
+        score: match.score,
+      };
+    });
+    scored.sort((a, b) => a.score - b.score);
+    return scored.slice(0, limit).map((s) => s.item);
+  }
 
   function extractJsonArrayFromText(rawText: string): unknown[] | null {
     const trimmed = rawText.trim();
@@ -767,22 +953,26 @@ async function startServer() {
     style: DiscoverStyle,
     theme: string,
     excludeSet: Set<string>,
-    limit: number
+    limit: number,
+    options?: LiveDiscoverOptions
   ): Promise<{ items: DiscoveredStockItem[]; sources: GroundedSource[] }> {
     const items: DiscoveredStockItem[] = [];
+    const fallbackItems: DiscoveredStockItem[] = [];
     const sources: GroundedSource[] = [];
     const seen = new Set<string>();
     const wantsEtf = /etf|リート|reit|投信/i.test(theme);
+    const effectiveTheme =
+      theme || (options?.targetSector ? SECTOR_JP_SEARCH_QUERY[options.targetSector] : '');
 
-    if (theme) {
+    if (effectiveTheme) {
       const [rss1, rss2] = await Promise.all([
         fetchRssFeed(
-          `https://news.google.com/rss/search?q=${encodeURIComponent(`${theme} 株価・株式情報 Yahoo!ファイナンス`)}&hl=ja&gl=JP&ceid=JP:ja`,
+          `https://news.google.com/rss/search?q=${encodeURIComponent(`${effectiveTheme} 株価・株式情報 Yahoo!ファイナンス`)}&hl=ja&gl=JP&ceid=JP:ja`,
           'Yahoo!ファイナンス',
           5500
         ),
         fetchRssFeed(
-          `https://news.google.com/rss/search?q=${encodeURIComponent(`${theme} 関連株 銘柄 注目`)}&hl=ja&gl=JP&ceid=JP:ja`,
+          `https://news.google.com/rss/search?q=${encodeURIComponent(`${effectiveTheme} 関連株 銘柄 注目`)}&hl=ja&gl=JP&ceid=JP:ja`,
           'Googleニュース',
           5500
         ),
@@ -798,7 +988,7 @@ async function startServer() {
         }
       }
 
-      const candidateCodes = Array.from(codeToNews.keys()).slice(0, 10);
+      const candidateCodes = Array.from(codeToNews.keys()).slice(0, 12);
       const enriched = await Promise.all(
         candidateCodes.map(async (code) => {
           const sym = `${code}.T`;
@@ -814,6 +1004,8 @@ async function startServer() {
         if (items.length >= limit) break;
         if (!row.jpTitle || seen.has(row.code)) continue;
         if (!wantsEtf && JP_ETF_SKIP_RE.test(row.jpTitle)) continue;
+        const detectedSector = mapYahooSectorToGameSector('', effectiveTheme, 'EQUITY', row.jpTitle);
+        if (options?.excludeSector && detectedSector === options.excludeSector) continue;
         seen.add(row.code);
 
         const chgText =
@@ -825,8 +1017,11 @@ async function startServer() {
           .replace(/：株価・株式情報.*$/, '')
           .trim()
           .slice(0, 56);
+        const prefix =
+          options?.reasonPrefix ??
+          (theme ? `「${theme}」関連の注目ニュースで浮上` : `「${effectiveTheme}」分野の注目銘柄`);
         const reasonParts = [
-          `「${theme}」関連の注目ニュースで浮上`,
+          prefix,
           chgText,
           headline && !headline.includes(row.jpTitle) ? `（${headline}）` : '',
         ].filter(Boolean);
@@ -835,14 +1030,22 @@ async function startServer() {
         const risk: 'low' | 'mid' | 'high' =
           absChg >= 0.04 ? 'high' : style === 'dividend' || style === 'value' ? 'low' : 'mid';
 
-        items.push({
+        const candidate: DiscoveredStockItem = {
           ticker: row.code,
           name: row.jpTitle.slice(0, 40),
           marketLabel: '日本株',
-          sector: mapYahooSectorToGameSector('', theme, 'EQUITY', row.jpTitle),
+          sector: detectedSector,
           risk,
           reason: reasonParts.join(' · ').slice(0, 150),
-        });
+          nativePrice: row.quote?.nativePrice,
+          nativeCurrency: row.quote?.currency ?? 'JPY',
+          dailyChangePct: row.quote?.changePct,
+        };
+        if (options?.preferLowRisk && risk === 'high') {
+          fallbackItems.push(candidate);
+        } else {
+          items.push(candidate);
+        }
         if (row.article?.link) {
           sources.push({
             url: row.article.link,
@@ -875,79 +1078,181 @@ async function startServer() {
           metricUnit: '値上がり率ランキング掲載',
         },
       };
+      const volumeRanking = {
+        url: 'https://finance.yahoo.co.jp/stocks/ranking/volume?market=all&term=daily',
+        label: '出来高ランキング上位',
+        metricUnit: '出来高上位の流動性銘柄',
+      };
 
-      const target = rankingMeta[style];
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5500);
-      try {
-        const res = await fetch(target.url, {
-          signal: controller.signal,
-          headers: { ...YAHOO_HEADERS, Accept: 'text/html' },
-        });
-        if (res.ok) {
+      const useBudgetPool = Boolean(options?.budgetJpy && options.budgetJpy > 0);
+      const rankingTargets = useBudgetPool
+        ? options?.budgetMode
+          ? [
+              { ...rankingMeta.growth, kind: 'growth' as const },
+              { ...rankingMeta.dividend, kind: 'dividend' as const },
+              { ...rankingMeta.value, kind: 'value' as const },
+              { ...volumeRanking, kind: 'volume' as const },
+            ]
+          : [
+              { ...rankingMeta[style], kind: style },
+              ...(style !== 'growth' ? [{ ...rankingMeta.growth, kind: 'growth' as const }] : []),
+              ...(style !== 'dividend' ? [{ ...rankingMeta.dividend, kind: 'dividend' as const }] : []),
+              { ...volumeRanking, kind: 'volume' as const },
+            ]
+        : [{ ...rankingMeta[style], kind: style }];
+
+      const fetchRankingRows = async (target: {
+        url: string;
+        label: string;
+        metricUnit: string;
+        kind: DiscoverStyle | 'volume';
+      }) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5500);
+        try {
+          const res = await fetch(target.url, {
+            signal: controller.signal,
+            headers: { ...YAHOO_HEADERS, Accept: 'text/html' },
+          });
+          if (!res.ok) return { target, rows: [] as string[] };
           const html = await res.text();
-          const rows = [...html.matchAll(/<tr[\s\S]*?<\/tr>/g)].map((m) => m[0]);
-          let addedFromRanking = 0;
+          return {
+            target,
+            rows: [...html.matchAll(/<tr[\s\S]*?<\/tr>/g)].map((m) => m[0]),
+          };
+        } catch {
+          return { target, rows: [] as string[] };
+        } finally {
+          clearTimeout(timer);
+        }
+      };
 
-          for (const rowHtml of rows) {
-            if (items.length >= limit) break;
-            const codeMatch = rowHtml.match(/quote\/([0-9]{4}|[0-9]{3}[A-Z])\.T/);
-            if (!codeMatch?.[1]) continue;
-            const code = codeMatch[1].toUpperCase();
-            if (seen.has(code) || excludeSet.has(code)) continue;
+      const rankingResults = await Promise.all(rankingTargets.map(fetchRankingRows));
+      const poolLimit = useBudgetPool ? 160 : limit;
+      const budgetItems: DiscoveredStockItem[] = [];
 
-            const plain = decodeXmlEntities(rowHtml);
-            const nameMatch = plain.match(/^\d+\s+(.+?)\s+(?:[0-9]{4}|[0-9]{3}[A-Z])\s+(東証[A-Z]+)/);
-            const rawName = (nameMatch?.[1] ?? '')
-              .replace(/[（(]株[）)]/g, '')
-              .replace(/投資法人/g, '')
-              .trim();
-            const board = nameMatch?.[2] ?? '東証';
-            if (!rawName || rawName.length < 2) continue;
-            if (!wantsEtf && JP_ETF_SKIP_RE.test(rawName)) continue;
+      for (const { target, rows } of rankingResults) {
+        let addedFromRanking = 0;
 
-            const pctMatch = plain.match(/([+-]?\d+(?:\.\d+)?)\s*%/);
-            const perMatch = plain.match(/(?:\(連\)|\(単\)|（連）|（単）)\s*(\d+(?:\.\d+)?)\s*$/);
-            const priceMatch = plain.match(/掲示板\s+([\d,]+(?:\.\d+)?)/);
+        for (const rowHtml of rows) {
+          if (!useBudgetPool && items.length >= poolLimit) break;
+          const codeMatch = rowHtml.match(/quote\/([0-9]{4}|[0-9]{3}[A-Z])\.T/);
+          if (!codeMatch?.[1]) continue;
+          const code = codeMatch[1].toUpperCase();
+          if (seen.has(code) || excludeSet.has(code)) continue;
 
-            let detail = target.metricUnit;
-            if (style === 'dividend' && pctMatch) {
-              const yieldVal = pctMatch[1].replace(/^\+/, '');
-              detail = `${board} · 予想配当利回り ${yieldVal}%（Yahoo!ファイナンスランキング上位）`;
-            } else if (style === 'momentum' && pctMatch) {
-              detail = `${board} · 前日比 ${pctMatch[1]}% の急上昇（値上がり率上位）`;
-            } else if (style === 'value' && perMatch) {
-              detail = `${board} · 予想PER ${perMatch[1]}倍 の割安圏（低PER上位）`;
-            } else if (style === 'growth' && pctMatch) {
-              detail = `${board} · 前日比 ${pctMatch[1]}% · 市場の売買代金トップ級で注目集中`;
-            }
-            if (priceMatch?.[1]) {
-              detail = `${detail}（直近値 ${priceMatch[1]}円）`;
-            }
+          const plain = decodeXmlEntities(rowHtml);
+          const nameMatch = plain.match(/^\d+\s+(.+?)\s+(?:[0-9]{4}|[0-9]{3}[A-Z])\s+(東証[A-Z]+)/);
+          const rawName = (nameMatch?.[1] ?? '')
+            .replace(/[（(]株[）)]/g, '')
+            .replace(/投資法人/g, '')
+            .trim();
+          const board = nameMatch?.[2] ?? '東証';
+          if (!rawName || rawName.length < 2) continue;
+          if (!wantsEtf && JP_ETF_SKIP_RE.test(rawName)) continue;
 
-            seen.add(code);
-            addedFromRanking++;
-            items.push({
-              ticker: code,
-              name: rawName.slice(0, 40),
-              marketLabel: '日本株',
-              sector: mapYahooSectorToGameSector('', '', 'EQUITY', rawName),
-              risk: style === 'momentum' ? 'high' : style === 'dividend' || style === 'value' ? 'low' : 'mid',
-              reason: detail.slice(0, 150),
-            });
+          const pctMatch = plain.match(/([+-]?\d+(?:\.\d+)?)\s*%/);
+          const perMatch = plain.match(/(?:\(連\)|\(単\)|（連）|（単）)\s*(\d+(?:\.\d+)?)\s*$/);
+          const priceMatch = plain.match(/掲示板\s+([\d,]+(?:\.\d+)?)/);
+          const parsedPrice = priceMatch?.[1]
+            ? Number(priceMatch[1].replace(/,/g, ''))
+            : undefined;
+          if (useBudgetPool && (!parsedPrice || !Number.isFinite(parsedPrice) || parsedPrice <= 0)) {
+            continue;
           }
 
-          if (addedFromRanking > 0) {
-            sources.push({
-              url: target.url,
-              title: `Yahoo!ファイナンス ${target.label}`,
-            });
+          let detail = target.metricUnit;
+          if (target.kind === 'dividend' && pctMatch) {
+            const yieldVal = pctMatch[1].replace(/^\+/, '');
+            detail = `${board} · 予想配当利回り ${yieldVal}%（ランキング上位）`;
+          } else if (target.kind === 'momentum' && pctMatch) {
+            detail = `${board} · 前日比 ${pctMatch[1]}% の急上昇（値上がり率上位）`;
+          } else if (target.kind === 'value' && perMatch) {
+            detail = `${board} · 予想PER ${perMatch[1]}倍 の割安圏（低PER上位）`;
+          } else if (target.kind === 'growth' && pctMatch) {
+            detail = `${board} · 前日比 ${pctMatch[1]}% · 売買代金トップ級の注目株`;
+          } else if (target.kind === 'volume' && pctMatch) {
+            detail = `${board} · 前日比 ${pctMatch[1]}% · 出来高上位`;
+          }
+          if (priceMatch?.[1]) {
+            detail = `${detail}（直近値 ${priceMatch[1]}円）`;
+          }
+
+          seen.add(code);
+          const detectedSector = mapYahooSectorToGameSector('', '', 'EQUITY', rawName);
+          const parsedPct = pctMatch?.[1] ? Number(pctMatch[1]) / 100 : undefined;
+          const risk: 'low' | 'mid' | 'high' =
+            target.kind === 'momentum'
+              ? 'high'
+              : target.kind === 'dividend' || target.kind === 'value'
+                ? 'low'
+                : 'mid';
+          const candidate: DiscoveredStockItem = {
+            ticker: code,
+            name: rawName.slice(0, 40),
+            marketLabel: '日本株',
+            sector: detectedSector,
+            risk,
+            reason: (options?.reasonPrefix ? `${options.reasonPrefix} · ${detail}` : detail).slice(0, 150),
+            nativePrice: Number.isFinite(parsedPrice) ? parsedPrice : undefined,
+            nativeCurrency: 'JPY',
+            dailyChangePct:
+              target.kind !== 'dividend' && Number.isFinite(parsedPct) ? parsedPct : undefined,
+          };
+
+          const isExcludedSector =
+            Boolean(options?.excludeSector) && detectedSector === options?.excludeSector;
+          const isTargetMismatch =
+            Boolean(options?.targetSector) && detectedSector !== options?.targetSector;
+          const isRiskMismatch = Boolean(options?.preferLowRisk) && risk === 'high';
+          if (isExcludedSector || isTargetMismatch || isRiskMismatch) {
+            fallbackItems.push(candidate);
+            continue;
+          }
+
+          addedFromRanking++;
+          if (useBudgetPool) {
+            budgetItems.push(candidate);
+          } else {
+            items.push(candidate);
           }
         }
-      } catch {
-        // ignore and let caller inspect collected items
-      } finally {
-        clearTimeout(timer);
+
+        if (addedFromRanking > 0) {
+          sources.push({
+            url: target.url,
+            title: `Yahoo!ファイナンス ${target.label}`,
+          });
+        }
+      }
+
+      if (useBudgetPool && options?.budgetJpy) {
+        const mergedPool = [...items, ...budgetItems];
+        const usdRate = options.usdJpyRate ?? 150;
+        const rankedPrimary = applyBudgetScoring(mergedPool, options.budgetJpy, usdRate, limit);
+        items.length = 0;
+        items.push(...rankedPrimary);
+        if (items.length < limit && fallbackItems.length > 0) {
+          const allowedFb = fallbackItems.filter(
+            (fb) => !(options.excludeSector && fb.sector === options.excludeSector)
+          );
+          const rankedFb = applyBudgetScoring(
+            allowedFb,
+            options.budgetJpy,
+            usdRate,
+            limit - items.length
+          );
+          items.push(...rankedFb);
+        }
+        return { items, sources };
+      }
+    }
+
+    if (items.length < limit && fallbackItems.length > 0) {
+      for (const fb of fallbackItems) {
+        if (items.length >= limit) break;
+        if (options?.excludeSector && fb.sector === options.excludeSector) continue;
+        items.push(fb);
       }
     }
 
@@ -958,14 +1263,23 @@ async function startServer() {
     style: DiscoverStyle,
     theme: string,
     excludeSet: Set<string>,
-    limit: number
+    limit: number,
+    options?: LiveDiscoverOptions
   ): Promise<{ items: DiscoveredStockItem[]; sources: GroundedSource[] }> {
     const items: DiscoveredStockItem[] = [];
+    const fallbackItems: DiscoveredStockItem[] = [];
     const sources: GroundedSource[] = [];
     const seen = new Set<string>();
+    const usQuery =
+      theme
+        ? translateThemeToUsQuery(theme)
+        : options?.targetSector
+          ? SECTOR_US_SEARCH_QUERY[options.targetSector]
+          : options?.preferLowRisk
+            ? 'high dividend ETF'
+            : '';
 
-    if (theme) {
-      const usQuery = translateThemeToUsQuery(theme);
+    if (usQuery) {
       const searchData = await fetchJsonWithTimeout<{
         quotes?: Array<{
           symbol?: string;
@@ -1012,22 +1326,38 @@ async function startServer() {
         const priceStr = row.quote?.nativePrice ? `現在値 $${row.quote.nativePrice.toFixed(2)}` : '';
         const industryJa = row.meta.industry ? translateIndustryToJa(row.meta.industry) : '';
 
-        items.push({
+        const detectedSector = mapYahooSectorToGameSector(
+          row.meta.sector ?? '',
+          row.meta.industry ?? '',
+          row.meta.quoteType ?? 'EQUITY',
+          displayName
+        );
+        if (options?.excludeSector && detectedSector === options.excludeSector) continue;
+
+        const risk: 'low' | 'mid' | 'high' =
+          Math.abs(chgPct ?? 0) >= 0.04 ? 'high' : isEtf ? 'low' : 'mid';
+        const prefix =
+          options?.reasonPrefix ??
+          (theme ? `「${theme}」検索ヒット` : `${SECTOR_JP_LABEL[options?.targetSector ?? detectedSector]}候補`);
+        const candidate: DiscoveredStockItem = {
           ticker: sym,
           name: displayName,
           marketLabel: isEtf ? '米国ETF' : '米国株',
-          sector: mapYahooSectorToGameSector(
-            row.meta.sector ?? '',
-            row.meta.industry ?? '',
-            row.meta.quoteType ?? 'EQUITY',
-            displayName
-          ),
-          risk: Math.abs(chgPct ?? 0) >= 0.04 ? 'high' : isEtf ? 'low' : 'mid',
-          reason: [`「${theme}」検索ヒット`, industryJa, priceStr, chgStr]
+          sector: detectedSector,
+          risk,
+          reason: [prefix, industryJa, priceStr, chgStr]
             .filter(Boolean)
             .join(' · ')
             .slice(0, 150),
-        });
+          nativePrice: row.quote?.nativePrice,
+          nativeCurrency: row.quote?.currency ?? 'USD',
+          dailyChangePct: chgPct,
+        };
+        if (options?.preferLowRisk && risk === 'high') {
+          fallbackItems.push(candidate);
+        } else {
+          items.push(candidate);
+        }
         sources.push({
           url: `https://finance.yahoo.com/quote/${encodeURIComponent(sym)}`,
           title: `Yahoo Finance: ${sym}`.slice(0, 70),
@@ -1106,19 +1436,42 @@ async function startServer() {
         }
         parts.push(target.label);
 
-        items.push({
+        const detectedSector = mapYahooSectorToGameSector('', '', q.quoteType ?? 'EQUITY', displayName);
+        const risk: 'low' | 'mid' | 'high' =
+          style === 'momentum' || Math.abs(q.regularMarketChangePercent ?? 0) >= 4
+            ? 'high'
+            : style === 'dividend' || style === 'value'
+              ? 'low'
+              : 'mid';
+        const candidate: DiscoveredStockItem = {
           ticker: sym,
           name: displayName,
           marketLabel: q.quoteType === 'ETF' ? '米国ETF' : '米国株',
-          sector: mapYahooSectorToGameSector('', '', q.quoteType ?? 'EQUITY', displayName),
-          risk:
-            style === 'momentum' || Math.abs(q.regularMarketChangePercent ?? 0) >= 4
-              ? 'high'
-              : style === 'dividend' || style === 'value'
-                ? 'low'
-                : 'mid',
-          reason: parts.join(' · ').slice(0, 150),
-        });
+          sector: detectedSector,
+          risk,
+          reason: (options?.reasonPrefix
+            ? `${options.reasonPrefix} · ${parts.join(' · ')}`
+            : parts.join(' · ')
+          ).slice(0, 150),
+          nativePrice: typeof q.regularMarketPrice === 'number' ? q.regularMarketPrice : undefined,
+          nativeCurrency: 'USD',
+          dailyChangePct:
+            typeof q.regularMarketChangePercent === 'number'
+              ? q.regularMarketChangePercent / 100
+              : undefined,
+        };
+        if (options?.excludeSector && detectedSector === options.excludeSector) {
+          continue;
+        }
+        if (options?.preferLowRisk && risk === 'high') {
+          fallbackItems.push(candidate);
+          continue;
+        }
+        if (options?.targetSector && detectedSector !== options.targetSector) {
+          fallbackItems.push(candidate);
+          continue;
+        }
+        items.push(candidate);
       }
 
       if (added > 0) {
@@ -1126,6 +1479,27 @@ async function startServer() {
           url: `https://finance.yahoo.com/research-hub/screener/${target.scrId}/`,
           title: `Yahoo Finance: ${target.label}`,
         });
+      }
+    }
+
+    if (options?.budgetJpy && options.budgetJpy > 0) {
+      const usdRate = options.usdJpyRate ?? 150;
+      const primary = applyBudgetScoring(items, options.budgetJpy, usdRate, limit);
+      if (primary.length < limit && fallbackItems.length > 0) {
+        const allowedFb = fallbackItems.filter(
+          (fb) => !(options.excludeSector && fb.sector === options.excludeSector)
+        );
+        const fill = applyBudgetScoring(allowedFb, options.budgetJpy, usdRate, limit - primary.length);
+        return { items: [...primary, ...fill], sources };
+      }
+      return { items: primary, sources };
+    }
+
+    if (items.length < limit && fallbackItems.length > 0) {
+      for (const fb of fallbackItems) {
+        if (items.length >= limit) break;
+        if (options?.excludeSector && fb.sector === options.excludeSector) continue;
+        items.push(fb);
       }
     }
 
@@ -1155,22 +1529,92 @@ async function startServer() {
           .filter((t: string) => /^[A-Z0-9.\-]{1,12}$/.test(t))
       : [];
 
+    const rawReplace = req.body?.replaceTarget;
+    const rawBudget = rawReplace && typeof rawReplace === 'object'
+      ? Number((rawReplace as Record<string, unknown>).budgetJpy)
+      : NaN;
+    const rawUsdJpy = rawReplace && typeof rawReplace === 'object'
+      ? Number((rawReplace as Record<string, unknown>).usdJpyRate)
+      : NaN;
+    const replaceTarget =
+      rawReplace && typeof rawReplace === 'object'
+        ? {
+            ticker: String((rawReplace as Record<string, unknown>).ticker ?? '')
+              .trim()
+              .toUpperCase()
+              .replace(/\.T$/i, '')
+              .slice(0, 16),
+            name: String((rawReplace as Record<string, unknown>).name ?? '').trim().slice(0, 40),
+            sector: VALID_SECTORS.has(String((rawReplace as Record<string, unknown>).sector ?? ''))
+              ? (String((rawReplace as Record<string, unknown>).sector) as SectorId)
+              : undefined,
+            marketLabel: String((rawReplace as Record<string, unknown>).marketLabel ?? '').trim().slice(0, 20),
+            dropPct: Number.isFinite(Number((rawReplace as Record<string, unknown>).dropPct))
+              ? Number((rawReplace as Record<string, unknown>).dropPct)
+              : undefined,
+            budgetJpy: Number.isFinite(rawBudget) && rawBudget >= 100 ? Math.round(rawBudget) : undefined,
+            usdJpyRate: Number.isFinite(rawUsdJpy) && rawUsdJpy > 50 && rawUsdJpy < 400 ? rawUsdJpy : 150,
+            policy: VALID_REPLACE_POLICIES.has(String((rawReplace as Record<string, unknown>).policy ?? ''))
+              ? (String((rawReplace as Record<string, unknown>).policy) as ReplacePolicy)
+              : ('near_budget' as ReplacePolicy),
+          }
+        : null;
+
+    const effectiveStyle: DiscoverStyle = replaceTarget
+      ? replaceTarget.policy === 'defensive'
+        ? 'dividend'
+        : replaceTarget.policy === 'momentum'
+          ? 'momentum'
+          : replaceTarget.policy === 'diversify'
+            ? style === 'dividend' || style === 'value'
+              ? style
+              : 'value'
+            : style
+      : style;
+
     const ai = getGeminiClient();
     if (!ai) {
       const excludeSet = new Set<string>(excludeTickers);
+      if (replaceTarget?.ticker) excludeSet.add(replaceTarget.ticker);
       const jpLimit = market === 'jp' ? 6 : market === 'us' ? 0 : 3;
       const usLimit = market === 'us' ? 6 : market === 'jp' ? 0 : 3;
 
+      const liveOptions: LiveDiscoverOptions | undefined = replaceTarget
+        ? {
+            targetSector:
+              replaceTarget.policy === 'same_sector' ? replaceTarget.sector : undefined,
+            excludeSector:
+              replaceTarget.policy === 'diversify' ? replaceTarget.sector : undefined,
+            preferLowRisk: replaceTarget.policy === 'defensive',
+            budgetJpy: replaceTarget.budgetJpy,
+            usdJpyRate: replaceTarget.usdJpyRate,
+            budgetMode: replaceTarget.policy === 'near_budget',
+            reasonPrefix:
+              replaceTarget.policy === 'near_budget' && replaceTarget.budgetJpy
+                ? `売却額（約${replaceTarget.budgetJpy.toLocaleString('ja-JP')}円）に近い入替候補`
+                : replaceTarget.policy === 'same_sector' && replaceTarget.sector
+                  ? `同業種（${SECTOR_JP_LABEL[replaceTarget.sector]}）の入替候補`
+                  : replaceTarget.policy === 'diversify' && replaceTarget.sector
+                    ? `${SECTOR_JP_LABEL[replaceTarget.sector]}からの分散入替候補`
+                    : replaceTarget.policy === 'defensive'
+                      ? '安定・低変動重視の入替候補'
+                      : '上昇トレンド重視の入替候補',
+          }
+        : undefined;
+
       const [jpRes, usRes] = await Promise.all([
         jpLimit > 0
-          ? discoverJapanStocksLive(style, theme, excludeSet, jpLimit)
+          ? discoverJapanStocksLive(effectiveStyle, theme, excludeSet, jpLimit, liveOptions)
           : Promise.resolve({ items: [] as DiscoveredStockItem[], sources: [] as GroundedSource[] }),
         usLimit > 0
-          ? discoverUsStocksLive(style, theme, excludeSet, usLimit)
+          ? discoverUsStocksLive(effectiveStyle, theme, excludeSet, usLimit, liveOptions)
           : Promise.resolve({ items: [] as DiscoveredStockItem[], sources: [] as GroundedSource[] }),
       ]);
 
-      const combinedItems = [...jpRes.items, ...usRes.items].slice(0, 6);
+      const merged = [...jpRes.items, ...usRes.items];
+      const combinedItems = replaceTarget?.budgetJpy
+        ? applyBudgetScoring(merged, replaceTarget.budgetJpy, replaceTarget.usdJpyRate, 6)
+        : merged.slice(0, 6);
       const sourceMap = new Map<string, GroundedSource>();
       for (const s of [...jpRes.sources, ...usRes.sources]) {
         const cleanUrl = sanitizeHttpUrl(s.url);
@@ -1196,9 +1640,12 @@ async function startServer() {
     }
 
     const today = new Date().toISOString().slice(0, 10);
+    const excludeList = replaceTarget?.ticker
+      ? Array.from(new Set([...excludeTickers, replaceTarget.ticker]))
+      : excludeTickers;
     const excludeLine =
-      excludeTickers.length > 0
-        ? `可能であれば以下の既存登録ティッカーは避け、新しい候補を優先してください: ${excludeTickers.join(', ')}`
+      excludeList.length > 0
+        ? `可能であれば以下の既存登録ティッカーは避け、新しい候補を優先してください: ${excludeList.join(', ')}`
         : '';
 
     const systemInstruction = [
@@ -1211,10 +1658,25 @@ async function startServer() {
       'name は日本語で分かりやすい正式名または通称、reason は直近の業績・材料・強みを1〜2文（80〜130文字以内）で簡潔に日本語で記述してください。',
     ].join('\n');
 
+    const replaceBlock = replaceTarget
+      ? [
+          `【損切り株の入替条件】`,
+          `入替対象: ${replaceTarget.name || '対象銘柄'}${replaceTarget.ticker ? `（${replaceTarget.ticker}）` : ''}${replaceTarget.sector ? ` / 業種: ${SECTOR_JP_LABEL[replaceTarget.sector]}` : ''}${typeof replaceTarget.dropPct === 'number' ? ` / 取得単価比: ${replaceTarget.dropPct.toFixed(1)}%` : ''}`,
+          replaceTarget.budgetJpy
+            ? `目標購入額（売却予定額）: 約${replaceTarget.budgetJpy.toLocaleString('ja-JP')}円（日本株は100株単位なので1株約${Math.round(replaceTarget.budgetJpy / 100).toLocaleString('ja-JP')}円前後、または複数単元で近い金額。米国株・ETFは1株約${replaceTarget.budgetJpy.toLocaleString('ja-JP')}円以下で近い金額）`
+            : '',
+          `抽出方針: ${REPLACE_POLICY_PROMPT[replaceTarget.policy]}`,
+          'reason には「元の銘柄の代わりとして選ばれる理由（業績・安定性・モメンタム・予算適合性等）」を具体的に書いてください。',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : '';
+
     const userPrompt = [
       `基準日: ${today}`,
       `対象市場: ${MARKET_LABEL_PROMPT[market]}`,
-      `投資スタイル: ${STYLE_PROMPT[style]}銘柄`,
+      `投資スタイル: ${STYLE_PROMPT[effectiveStyle]}銘柄`,
+      replaceBlock,
       theme ? `希望テーマ・キーワード: ${theme}` : '希望テーマ: 特に指定なし（今の市場で注目度の高いテーマ）',
       excludeLine,
       '上記条件に合う実在の有力候補を5〜6銘柄ピックアップし、指定のJSON配列のみを返してください。',
@@ -1324,8 +1786,34 @@ async function startServer() {
         }
       }
 
+      let responseItems = items;
+      if (replaceTarget?.budgetJpy) {
+        const enriched = await Promise.all(
+          items.map(async (item) => {
+            const sym =
+              item.marketLabel === '日本株' && !item.ticker.endsWith('.T')
+                ? `${item.ticker}.T`
+                : item.ticker;
+            const quote = await fetchYahooChartQuote(sym);
+            if (!quote) return item;
+            return {
+              ...item,
+              nativePrice: quote.nativePrice,
+              nativeCurrency: quote.currency,
+              dailyChangePct: quote.changePct,
+            };
+          })
+        );
+        responseItems = applyBudgetScoring(
+          enriched,
+          replaceTarget.budgetJpy,
+          replaceTarget.usdJpyRate,
+          6
+        );
+      }
+
       res.json({
-        items,
+        items: responseItems,
         sources: Array.from(sourceMap.values()).slice(0, 10),
         fetchedAt: new Date().toISOString(),
         via: 'gemini_search',
@@ -1389,9 +1877,34 @@ async function startServer() {
         return { stockId: stock.id, items: existing.items, topPubTs: 0 };
       }
 
+      const matchTerms = getStockMatchTerms(stock);
+      const isStaticQuoteTitle = (title: string): boolean =>
+        /：株価・株式情報|株価チャート|リアルタイム株価|企業情報・業績|銘柄詳細|掲示板|株主優待一覧/.test(
+          title
+        );
+      const matchesStockRelevance = (raw: RawRssItem): boolean => {
+        if (matchTerms.length === 0) return true;
+        const haystack = `${raw.title} ${raw.description ?? ''}`.normalize('NFKC').toLowerCase();
+        return matchTerms.some((term) => {
+          if (/^[a-z0-9.\-]+$/.test(term)) {
+            const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i').test(haystack);
+          }
+          return haystack.includes(term);
+        });
+      };
+
+      const countRelevant = (list: RawRssItem[]): number =>
+        list.filter((r) => !isStaticQuoteTitle(r.title) && matchesStockRelevance(r)).length;
+
       const recentUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(`(${query}) when:7d`)}&hl=ja&gl=JP&ceid=JP:ja`;
       let rawItems = await fetchRssFeed(recentUrl, 'Googleニュース', 5500);
-      if (rawItems.length < 2) {
+      if (countRelevant(rawItems) < 2) {
+        const monthUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(`(${query}) when:30d`)}&hl=ja&gl=JP&ceid=JP:ja`;
+        const monthItems = await fetchRssFeed(monthUrl, 'Googleニュース', 5500);
+        rawItems = [...rawItems, ...monthItems];
+      }
+      if (countRelevant(rawItems) < 2) {
         const fallbackUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=ja&gl=JP&ceid=JP:ja`;
         const fallbackItems = await fetchRssFeed(fallbackUrl, 'Googleニュース', 5500);
         rawItems = [...rawItems, ...fallbackItems];
@@ -1406,11 +1919,8 @@ async function startServer() {
 
       for (let i = 0; i < rawItems.length && items.length < 4; i++) {
         const raw = rawItems[i];
-        const isStaticQuotePage =
-          /：株価・株式情報|株価チャート|リアルタイム株価|企業情報・業績|銘柄詳細|掲示板|株主優待一覧/.test(
-            raw.title
-          );
-        if (isStaticQuotePage) continue;
+        if (isStaticQuoteTitle(raw.title)) continue;
+        if (!matchesStockRelevance(raw)) continue;
         const key = raw.title.slice(0, 26);
         if (seen.has(key)) continue;
         seen.add(key);
