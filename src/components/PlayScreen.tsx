@@ -12,6 +12,7 @@ import {
   Pencil,
   RefreshCw,
   RotateCcw,
+  Save,
   Volume2,
   VolumeX,
   X,
@@ -73,6 +74,9 @@ interface PlayScreenProps {
   nextPriceFetchInSec: number;
   onFetchLivePrices: () => void;
   onChangePriceFeed: (mode: PriceFeedMode, intervalSec: PriceFetchIntervalSec) => void;
+  lastSavedAt?: string | null;
+  storageError?: string | null;
+  onManualSave?: () => void;
 }
 
 const QTY_OPTIONS = [1, 5, 10] as const;
@@ -154,6 +158,9 @@ export function PlayScreen({
   nextPriceFetchInSec,
   onFetchLivePrices,
   onChangePriceFeed,
+  lastSavedAt,
+  storageError,
+  onManualSave,
 }: PlayScreenProps) {
   const [selectedId, setSelectedId] = useState<string>(state.stockDefinitions[0]?.id ?? '');
   const [qtyMode, setQtyMode] = useState<1 | 5 | 10 | 'half' | 'max'>(1);
@@ -475,6 +482,41 @@ export function PlayScreen({
               <RotateCcw className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">最初から</span>
             </button>
+            {onManualSave && (
+              <button
+                type="button"
+                onClick={onManualSave}
+                title={
+                  storageError
+                    ? `保存エラー: ${storageError}`
+                    : lastSavedAt
+                      ? `最終自動保存 ${new Date(lastSavedAt).toLocaleTimeString('ja-JP', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                        })}（クリックで今すぐ保存）`
+                      : 'クリックして途中経過をローカルストレージに保存'
+                }
+                className={`flex items-center gap-1 text-xs transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                  storageError
+                    ? 'font-bold text-[#B84432] hover:text-[#963626]'
+                    : 'text-[#5A6068] hover:text-[#185B43]'
+                }`}
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span className="hidden md:inline font-mono">
+                  {storageError
+                    ? '保存失敗'
+                    : lastSavedAt
+                      ? `保存 ${new Date(lastSavedAt).toLocaleTimeString('ja-JP', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                        })}`
+                      : '保存'}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onReturnHome}
@@ -496,6 +538,26 @@ export function PlayScreen({
       </header>
 
       <main className="flex-1 max-w-[1280px] w-full mx-auto px-4 sm:px-6 py-5 space-y-5">
+        {storageError && (
+          <div
+            role="alert"
+            className="px-4 py-2.5 rounded-xl bg-[#B84432]/[0.07] border border-[#B84432]/40 text-xs text-[#B84432] flex flex-wrap items-center justify-between gap-2"
+          >
+            <span>
+              <span className="font-bold mr-1">ローカルストレージ保存エラー:</span>
+              {storageError}
+            </span>
+            {onManualSave && (
+              <button
+                type="button"
+                onClick={onManualSave}
+                className="px-2.5 py-1 rounded-md border border-[#B84432]/45 bg-white font-bold hover:border-[#B84432] transition-colors whitespace-nowrap shrink-0"
+              >
+                再試行
+              </button>
+            )}
+          </div>
+        )}
         {/* Unified Status, Clocks & Portfolio HUD Card */}
         <section
           aria-label="運用状況・資産・ゲームセット条件・現在価格設定"

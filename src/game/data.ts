@@ -1,4 +1,5 @@
 import { Difficulty, MarketEvent, PriceFeedMode, PriceFetchIntervalSec, StockDefinition } from './types';
+import { StorageWriteResult, safeGetItem, safeSetItem } from './storage';
 
 export const TARGET_MULTIPLIER = 10;
 export const REALTIME_EVENT_TICKS = 30; // 30 real seconds
@@ -34,10 +35,10 @@ export function loadPriceFeedPrefs(): {
   mode: PriceFeedMode;
   intervalSec: PriceFetchIntervalSec;
 } {
+  const read = safeGetItem(PRICE_FEED_STORAGE_KEY);
+  if (!read.ok || !read.value) return { mode: 'yahoo', intervalSec: 30 };
   try {
-    const raw = localStorage.getItem(PRICE_FEED_STORAGE_KEY);
-    if (!raw) return { mode: 'yahoo', intervalSec: 30 };
-    const parsed = JSON.parse(raw) as { mode?: string; intervalSec?: number };
+    const parsed = JSON.parse(read.value) as { mode?: string; intervalSec?: number };
     const mode: PriceFeedMode = parsed.mode === 'sim' ? 'sim' : 'yahoo';
     const valid: PriceFetchIntervalSec[] = [0, 15, 30, 60, 300];
     const intervalSec = valid.includes(parsed.intervalSec as PriceFetchIntervalSec)
@@ -49,56 +50,64 @@ export function loadPriceFeedPrefs(): {
   }
 }
 
-export function savePriceFeedPrefs(mode: PriceFeedMode, intervalSec: PriceFetchIntervalSec): void {
-  try {
-    localStorage.setItem(PRICE_FEED_STORAGE_KEY, JSON.stringify({ mode, intervalSec }));
-  } catch {
-    // ignore storage errors
-  }
+export function savePriceFeedPrefs(
+  mode: PriceFeedMode,
+  intervalSec: PriceFetchIntervalSec
+): StorageWriteResult {
+  return safeSetItem(PRICE_FEED_STORAGE_KEY, JSON.stringify({ mode, intervalSec }));
+}
+
+export const DIFFICULTY_STORAGE_KEY = 'kabu_quest_difficulty_v1';
+
+export function loadDifficultyPref(): Difficulty {
+  const read = safeGetItem(DIFFICULTY_STORAGE_KEY);
+  if (!read.ok || !read.value) return 'standard';
+  return read.value === 'beginner' || read.value === 'standard' || read.value === 'hard'
+    ? read.value
+    : 'standard';
+}
+
+export function saveDifficultyPref(difficulty: Difficulty): StorageWriteResult {
+  return safeSetItem(DIFFICULTY_STORAGE_KEY, difficulty);
+}
+
+export const MUTED_STORAGE_KEY = 'kabu_quest_muted_v1';
+
+export function loadMutedPref(): boolean {
+  const read = safeGetItem(MUTED_STORAGE_KEY);
+  return read.ok && read.value === '1';
+}
+
+export function saveMutedPref(muted: boolean): StorageWriteResult {
+  return safeSetItem(MUTED_STORAGE_KEY, muted ? '1' : '0');
 }
 
 export const STOP_LOSS_OPTIONS = [0, 5, 8, 10, 15, 20] as const;
 export const STOP_LOSS_STORAGE_KEY = 'kabu_quest_stop_loss_pct_v1';
 
 export function loadStopLossPct(): number {
-  try {
-    const raw = localStorage.getItem(STOP_LOSS_STORAGE_KEY);
-    if (raw === null) return 8;
-    const num = Number(raw);
-    return (STOP_LOSS_OPTIONS as readonly number[]).includes(num) ? num : 8;
-  } catch {
-    return 8;
-  }
+  const read = safeGetItem(STOP_LOSS_STORAGE_KEY);
+  if (!read.ok || read.value === null) return 8;
+  const num = Number(read.value);
+  return (STOP_LOSS_OPTIONS as readonly number[]).includes(num) ? num : 8;
 }
 
-export function saveStopLossPct(pct: number): void {
-  try {
-    localStorage.setItem(STOP_LOSS_STORAGE_KEY, String(pct));
-  } catch {
-    // ignore storage errors
-  }
+export function saveStopLossPct(pct: number): StorageWriteResult {
+  return safeSetItem(STOP_LOSS_STORAGE_KEY, String(pct));
 }
 
 export const MARKET_DROP_THRESHOLD_OPTIONS = [0, 1, 1.5, 2, 3, 4, 5] as const;
 export const MARKET_DROP_STORAGE_KEY = 'kabu_quest_market_drop_pct_v1';
 
 export function loadMarketDropThresholdPct(): number {
-  try {
-    const raw = localStorage.getItem(MARKET_DROP_STORAGE_KEY);
-    if (raw === null) return 2;
-    const num = Number(raw);
-    return (MARKET_DROP_THRESHOLD_OPTIONS as readonly number[]).includes(num) ? num : 2;
-  } catch {
-    return 2;
-  }
+  const read = safeGetItem(MARKET_DROP_STORAGE_KEY);
+  if (!read.ok || read.value === null) return 2;
+  const num = Number(read.value);
+  return (MARKET_DROP_THRESHOLD_OPTIONS as readonly number[]).includes(num) ? num : 2;
 }
 
-export function saveMarketDropThresholdPct(pct: number): void {
-  try {
-    localStorage.setItem(MARKET_DROP_STORAGE_KEY, String(pct));
-  } catch {
-    // ignore storage errors
-  }
+export function saveMarketDropThresholdPct(pct: number): StorageWriteResult {
+  return safeSetItem(MARKET_DROP_STORAGE_KEY, String(pct));
 }
 
 export const SPEED_INTERVAL_MS: Record<1, number> = {
@@ -430,72 +439,80 @@ export const SELECTED_ROSTER_STORAGE_KEY = 'kabu_quest_selected_roster_v1';
 export const STOCK_OVERRIDES_STORAGE_KEY = 'kabu_quest_stock_overrides_v1';
 export const HIDDEN_CATALOG_STORAGE_KEY = 'kabu_quest_hidden_catalog_v1';
 
+function isValidStoredStockDefinition(item: unknown): item is StockDefinition {
+  if (!item || typeof item !== 'object') return false;
+  const d = item as Partial<StockDefinition>;
+  return (
+    typeof d.id === 'string' &&
+    d.id.length > 0 &&
+    typeof d.ticker === 'string' &&
+    typeof d.name === 'string' &&
+    d.name.length > 0 &&
+    typeof d.basePrice === 'number' &&
+    Number.isFinite(d.basePrice) &&
+    d.basePrice > 0
+  );
+}
+
 export function loadHiddenCatalogIds(): string[] {
+  const read = safeGetItem(HIDDEN_CATALOG_STORAGE_KEY);
+  if (!read.ok || !read.value) return [];
   try {
-    const raw = localStorage.getItem(HIDDEN_CATALOG_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(read.value);
     return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : [];
   } catch {
     return [];
   }
 }
 
-export function saveHiddenCatalogIds(ids: string[]): void {
-  try {
-    localStorage.setItem(HIDDEN_CATALOG_STORAGE_KEY, JSON.stringify(ids));
-  } catch {
-    // ignore storage errors
-  }
+export function saveHiddenCatalogIds(ids: string[]): StorageWriteResult {
+  return safeSetItem(HIDDEN_CATALOG_STORAGE_KEY, JSON.stringify(ids));
 }
 
 export function loadCustomStocks(): StockDefinition[] {
+  const read = safeGetItem(CUSTOM_STOCKS_STORAGE_KEY);
+  if (!read.ok || !read.value) return [];
   try {
-    const raw = localStorage.getItem(CUSTOM_STOCKS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    const parsed = JSON.parse(read.value);
+    return Array.isArray(parsed) ? parsed.filter(isValidStoredStockDefinition) : [];
   } catch {
     return [];
   }
 }
 
-export function saveCustomStocks(customs: StockDefinition[]): void {
-  try {
-    localStorage.setItem(CUSTOM_STOCKS_STORAGE_KEY, JSON.stringify(customs));
-  } catch {
-    // ignore storage errors
-  }
+export function saveCustomStocks(customs: StockDefinition[]): StorageWriteResult {
+  return safeSetItem(CUSTOM_STOCKS_STORAGE_KEY, JSON.stringify(customs));
 }
 
 export function loadStockOverrides(): Record<string, StockDefinition> {
+  const read = safeGetItem(STOCK_OVERRIDES_STORAGE_KEY);
+  if (!read.ok || !read.value) return {};
   try {
-    const raw = localStorage.getItem(STOCK_OVERRIDES_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, StockDefinition>)
-      : {};
+    const parsed = JSON.parse(read.value);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, StockDefinition> = {};
+    for (const [key, val] of Object.entries(parsed)) {
+      if (isValidStoredStockDefinition(val)) {
+        out[key] = val;
+      }
+    }
+    return out;
   } catch {
     return {};
   }
 }
 
-export function saveStockOverrides(overrides: Record<string, StockDefinition>): void {
-  try {
-    localStorage.setItem(STOCK_OVERRIDES_STORAGE_KEY, JSON.stringify(overrides));
-  } catch {
-    // ignore storage errors
-  }
+export function saveStockOverrides(overrides: Record<string, StockDefinition>): StorageWriteResult {
+  return safeSetItem(STOCK_OVERRIDES_STORAGE_KEY, JSON.stringify(overrides));
 }
 
 export function loadSelectedRosterIds(): string[] {
+  const read = safeGetItem(SELECTED_ROSTER_STORAGE_KEY);
+  if (!read.ok || !read.value) return DEFAULT_ROSTER_IDS;
   try {
-    const raw = localStorage.getItem(SELECTED_ROSTER_STORAGE_KEY);
-    if (!raw) return DEFAULT_ROSTER_IDS;
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(read.value);
     if (Array.isArray(parsed) && parsed.length >= 1 && parsed.every((id) => typeof id === 'string')) {
-      return parsed;
+      return Array.from(new Set(parsed));
     }
     return DEFAULT_ROSTER_IDS;
   } catch {
@@ -503,12 +520,8 @@ export function loadSelectedRosterIds(): string[] {
   }
 }
 
-export function saveSelectedRosterIds(ids: string[]): void {
-  try {
-    localStorage.setItem(SELECTED_ROSTER_STORAGE_KEY, JSON.stringify(ids));
-  } catch {
-    // ignore storage errors
-  }
+export function saveSelectedRosterIds(ids: string[]): StorageWriteResult {
+  return safeSetItem(SELECTED_ROSTER_STORAGE_KEY, JSON.stringify(Array.from(new Set(ids))));
 }
 
 export function resolveRosterDefinitions(

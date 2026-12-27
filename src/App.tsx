@@ -14,16 +14,20 @@ import {
   SPEED_INTERVAL_MS,
   STOCK_CATALOG,
   loadCustomStocks,
+  loadDifficultyPref,
   loadHiddenCatalogIds,
   loadMarketDropThresholdPct,
+  loadMutedPref,
   loadPriceFeedPrefs,
   loadSelectedRosterIds,
   loadStockOverrides,
   loadStopLossPct,
   resolveRosterDefinitions,
   saveCustomStocks,
+  saveDifficultyPref,
   saveHiddenCatalogIds,
   saveMarketDropThresholdPct,
+  saveMutedPref,
   savePriceFeedPrefs,
   saveSelectedRosterIds,
   saveStockOverrides,
@@ -42,11 +46,13 @@ import {
   getStopLossInfo,
   loadHighScore,
   loadSavedGameState,
-  saveGameState,
+  loadSavedGameStateWithStatus,
+  saveGameStateWithResult,
   stepRealtimeTick,
   updateStockAvgCost,
   updateStockShares,
 } from './game/engine';
+import { StorageWriteResult, checkLocalStorageAvailability } from './game/storage';
 import {
   Difficulty,
   GameMode,
@@ -64,7 +70,7 @@ import {
 
 export default function App() {
   const mode: GameMode = 'realtime';
-  const [difficulty, setDifficulty] = useState<Difficulty>('standard');
+  const [difficulty, setDifficulty] = useState<Difficulty>(() => loadDifficultyPref());
   const [customStocks, setCustomStocks] = useState<StockDefinition[]>(() => loadCustomStocks());
   const [stockOverrides, setStockOverrides] = useState<Record<string, StockDefinition>>(() =>
     loadStockOverrides()
@@ -89,25 +95,55 @@ export default function App() {
   const [priceFetchIntervalSec, setPriceFetchIntervalSec] = useState<PriceFetchIntervalSec>(
     () => loadPriceFeedPrefs().intervalSec
   );
+  const [storageError, setStorageError] = useState<string | null>(() => {
+    const avail = checkLocalStorageAvailability();
+    if (!avail.available) return avail.message ?? 'ローカルストレージが利用できません。';
+    const loaded = loadSavedGameStateWithStatus();
+    return loaded.message ?? null;
+  });
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const handleStorageResult = useCallback((res: StorageWriteResult) => {
+    if (res.ok) {
+      setStorageError((prev) => (prev ? null : prev));
+    } else if (res.message) {
+      setStorageError(res.message);
+    }
+  }, []);
+  const handleSelectDifficulty = useCallback(
+    (next: Difficulty) => {
+      setDifficulty(next);
+      handleStorageResult(saveDifficultyPref(next));
+    },
+    [handleStorageResult]
+  );
   const [stopLossPct, setStopLossPct] = useState<number>(() => loadStopLossPct());
   const stopLossPctRef = useRef(stopLossPct);
   stopLossPctRef.current = stopLossPct;
-  const handleChangeStopLossPct = useCallback((nextPct: number) => {
-    setStopLossPct(nextPct);
-    saveStopLossPct(nextPct);
-  }, []);
+  const handleChangeStopLossPct = useCallback(
+    (nextPct: number) => {
+      setStopLossPct(nextPct);
+      handleStorageResult(saveStopLossPct(nextPct));
+    },
+    [handleStorageResult]
+  );
   const [marketDropThresholdPct, setMarketDropThresholdPct] = useState<number>(() =>
     loadMarketDropThresholdPct()
   );
   const marketDropThresholdPctRef = useRef(marketDropThresholdPct);
   marketDropThresholdPctRef.current = marketDropThresholdPct;
-  const handleChangeMarketDropThresholdPct = useCallback((nextPct: number) => {
-    setMarketDropThresholdPct(nextPct);
-    saveMarketDropThresholdPct(nextPct);
-  }, []);
-  const [savedGame, setSavedGame] = useState<SavedGameSnapshot | null>(() => loadSavedGameState());
+  const handleChangeMarketDropThresholdPct = useCallback(
+    (nextPct: number) => {
+      setMarketDropThresholdPct(nextPct);
+      handleStorageResult(saveMarketDropThresholdPct(nextPct));
+    },
+    [handleStorageResult]
+  );
+  const [savedGame, setSavedGame] = useState<SavedGameSnapshot | null>(() => {
+    const loaded = loadSavedGameStateWithStatus();
+    return loaded.snapshot;
+  });
   const [gameState, setGameState] = useState<GameState | null>(null);
-  const [muted, setMuted] = useState(false);
+  const [muted, setMuted] = useState<boolean>(() => loadMutedPref());
   const [realNewsLoading, setRealNewsLoading] = useState(false);
   const [realNewsError, setRealNewsError] = useState<string | null>(null);
   const [livePricesLoading, setLivePricesLoading] = useState(false);
@@ -115,6 +151,7 @@ export default function App() {
   const [nextPriceFetchInSec, setNextPriceFetchInSec] = useState<number>(
     () => loadPriceFeedPrefs().intervalSec
   );
+  const didMountPrefsRef = useRef(false);
   const liveFetchInFlightRef = useRef(false);
   const newsFetchInFlightRef = useRef(false);
   const pendingNewsFetchRef = useRef<{
@@ -189,10 +226,31 @@ export default function App() {
   }, [isRealtimeRunning, activeSpeed]);
 
   useEffect(() => {
+    if (!didMountPrefsRef.current) {
+      didMountPrefsRef.current = true;
+      return;
+    }
+    const results = [
+      saveCustomStocks(customStocks),
+      saveStockOverrides(stockOverrides),
+      saveHiddenCatalogIds(hiddenCatalogIds),
+      saveSelectedRosterIds(selectedRosterIds),
+    ];
+    const failed = results.find((r) => !r.ok);
+    if (failed) {
+      handleStorageResult(failed);
+    } else {
+      setStorageError((prev) => (prev ? null : prev));
+    }
+  }, [customStocks, stockOverrides, hiddenCatalogIds, selectedRosterIds, handleStorageResult]);
+
+  useEffect(() => {
     if (!gameState) return;
     if (gameState.screen === 'GAME_OVER' || gameState.goalAchieved) {
-      clearSavedGameState();
+      const rm = clearSavedGameState();
+      handleStorageResult(rm);
       setSavedGame(null);
+      setLastSavedAt(null);
       if (gameState.screen === 'GAME_OVER') {
         setHighScore(loadHighScore());
         window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -200,25 +258,36 @@ export default function App() {
       return;
     }
     if (gameState.screen === 'PLAYING') {
-      saveGameState(gameState);
+      const outcome = saveGameStateWithResult(gameState);
+      if (outcome.result.ok && outcome.snapshot) {
+        setLastSavedAt(outcome.snapshot.savedAt);
+        setStorageError((prev) => (prev ? null : prev));
+      } else {
+        handleStorageResult(outcome.result);
+      }
     }
-  }, [gameState]);
+  }, [gameState, handleStorageResult]);
 
-  // Flush latest mid-game state if the tab is closed or hidden
+  // Flush latest mid-game state if the tab is closed, navigated away, or hidden
   useEffect(() => {
     const flushSave = () => {
       const current = latestGameStateRef.current;
       if (current && current.screen === 'PLAYING' && !current.goalAchieved) {
-        saveGameState(current);
+        const outcome = saveGameStateWithResult(current);
+        if (!outcome.result.ok && outcome.result.message) {
+          setStorageError(outcome.result.message);
+        }
       }
     };
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') flushSave();
     };
     window.addEventListener('beforeunload', flushSave);
+    window.addEventListener('pagehide', flushSave);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('beforeunload', flushSave);
+      window.removeEventListener('pagehide', flushSave);
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, []);
@@ -455,20 +524,24 @@ export default function App() {
   };
 
   const handleResumeGame = () => {
-    const snapshot = loadSavedGameState();
-    if (!snapshot) {
+    const loaded = loadSavedGameStateWithStatus();
+    if (!loaded.snapshot) {
       setSavedGame(null);
+      if (loaded.message) setStorageError(loaded.message);
       return;
     }
-    const restored = snapshot.state;
+    const restored = loaded.snapshot.state;
     playSound('skill', restored.muted);
     setRealNewsError(null);
     setLivePricesError(null);
     setDifficulty(restored.difficulty);
+    handleStorageResult(saveDifficultyPref(restored.difficulty));
     setMuted(restored.muted);
+    handleStorageResult(saveMutedPref(restored.muted));
     setPriceFeedMode(restored.priceFeedMode);
     setPriceFetchIntervalSec(restored.priceFetchIntervalSec);
     setNextPriceFetchInSec(restored.priceFetchIntervalSec);
+    setLastSavedAt(loaded.snapshot.savedAt);
     setPrevBestClearSeconds(loadHighScore()?.bestClearSeconds ?? null);
     setGameState({
       ...restored,
@@ -491,8 +564,9 @@ export default function App() {
   };
 
   const handleDiscardSavedGame = () => {
-    clearSavedGameState();
+    handleStorageResult(clearSavedGameState());
     setSavedGame(null);
+    setLastSavedAt(null);
   };
 
   const handleChangePriceFeed = (
@@ -501,7 +575,7 @@ export default function App() {
   ) => {
     setPriceFeedMode(nextMode);
     setPriceFetchIntervalSec(nextIntervalSec);
-    savePriceFeedPrefs(nextMode, nextIntervalSec);
+    handleStorageResult(savePriceFeedPrefs(nextMode, nextIntervalSec));
     setNextPriceFetchInSec(nextIntervalSec);
     setLivePricesError(null);
     setGameState((prev) => {
@@ -541,7 +615,6 @@ export default function App() {
   const handleApplyRoster = (nextIds: string[]) => {
     const dedupedIds = Array.from(new Set(nextIds));
     setSelectedRosterIds(dedupedIds);
-    saveSelectedRosterIds(dedupedIds);
     const nextRoster = resolveRosterDefinitions(dedupedIds, customStocks, stockOverrides);
     if (gameState) {
       const hasAdded = nextRoster.some((d) => !gameState.stocks[d.id]);
@@ -586,25 +659,15 @@ export default function App() {
         );
       });
       if (catalogExists || customExists) return prev;
-      const next = [...prev, stock];
-      saveCustomStocks(next);
-      return next;
+      return [...prev, stock];
     });
   };
 
   const handleUpdateStock = (updated: StockDefinition) => {
     if (updated.isCustom) {
-      setCustomStocks((prev) => {
-        const next = prev.map((s) => (s.id === updated.id ? updated : s));
-        saveCustomStocks(next);
-        return next;
-      });
+      setCustomStocks((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
     } else {
-      setStockOverrides((prev) => {
-        const next = { ...prev, [updated.id]: updated };
-        saveStockOverrides(next);
-        return next;
-      });
+      setStockOverrides((prev) => ({ ...prev, [updated.id]: updated }));
     }
 
     // Sync active game definition immediately so edits reflect without losing progress
@@ -641,7 +704,6 @@ export default function App() {
     setStockOverrides((prev) => {
       const next = { ...prev };
       delete next[id];
-      saveStockOverrides(next);
       return next;
     });
     const original = STOCK_CATALOG.find((s) => s.id === id);
@@ -661,33 +723,19 @@ export default function App() {
   const handleDeleteStock = (id: string) => {
     const isCustom = customStocks.some((s) => s.id === id);
     if (isCustom) {
-      setCustomStocks((prev) => {
-        const next = prev.filter((s) => s.id !== id);
-        saveCustomStocks(next);
-        return next;
-      });
+      setCustomStocks((prev) => prev.filter((s) => s.id !== id));
     } else {
-      setHiddenCatalogIds((prev) => {
-        if (prev.includes(id)) return prev;
-        const next = [...prev, id];
-        saveHiddenCatalogIds(next);
-        return next;
-      });
+      setHiddenCatalogIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
     }
     setSelectedRosterIds((prev) => {
       if (!prev.includes(id)) return prev;
       const next = prev.filter((x) => x !== id);
-      if (next.length >= 1) {
-        saveSelectedRosterIds(next);
-        return next;
-      }
-      return prev;
+      return next.length >= 1 ? next : prev;
     });
   };
 
   const handleRestoreHiddenCatalog = () => {
     setHiddenCatalogIds([]);
-    saveHiddenCatalogIds([]);
   };
 
   const handleOpenReplaceModal = (stockId?: string) => {
@@ -707,9 +755,7 @@ export default function App() {
 
     setSelectedRosterIds((prev) => {
       if (prev.includes(newStock.id)) return prev;
-      const deduped = Array.from(new Set([...prev, newStock.id]));
-      saveSelectedRosterIds(deduped);
-      return deduped;
+      return Array.from(new Set([...prev, newStock.id]));
     });
 
     const current = latestGameStateRef.current;
@@ -791,17 +837,42 @@ export default function App() {
   };
 
   const handleToggleMute = () => {
-    setMuted((prev) => {
-      const next = !prev;
-      setGameState((gs) => (gs ? { ...gs, muted: next } : gs));
-      return next;
-    });
+    const next = !muted;
+    setMuted(next);
+    handleStorageResult(saveMutedPref(next));
+    setGameState((gs) => (gs ? { ...gs, muted: next } : gs));
+  };
+
+  const handleManualSave = () => {
+    const current = latestGameStateRef.current;
+    if (!current || current.screen !== 'PLAYING' || current.goalAchieved) return;
+    const outcome = saveGameStateWithResult(current);
+    if (outcome.result.ok && outcome.snapshot) {
+      setLastSavedAt(outcome.snapshot.savedAt);
+      setSavedGame(outcome.snapshot);
+      setStorageError(null);
+      setGameState((prev) =>
+        prev
+          ? {
+              ...prev,
+              toastMessage: outcome.compacted
+                ? '保存容量を抑えるためニュースを省いて途中経過を保存しました'
+                : '途中経過をローカルストレージに保存しました',
+            }
+          : prev
+      );
+    } else {
+      handleStorageResult(outcome.result);
+    }
   };
 
   const handleReturnHome = () => {
-    if (gameState && gameState.screen === 'PLAYING' && !gameState.goalAchieved) {
-      const snap = saveGameState(gameState);
-      setSavedGame(snap ?? loadSavedGameState());
+    const current = latestGameStateRef.current ?? gameState;
+    if (current && current.screen === 'PLAYING' && !current.goalAchieved) {
+      const outcome = saveGameStateWithResult(current);
+      handleStorageResult(outcome.result);
+      setSavedGame(outcome.snapshot ?? loadSavedGameState());
+      if (outcome.snapshot) setLastSavedAt(outcome.snapshot.savedAt);
     } else {
       setSavedGame(loadSavedGameState());
     }
@@ -819,7 +890,8 @@ export default function App() {
           roster={activeRoster}
           highScore={highScore}
           savedGame={savedGame}
-          onSelectDifficulty={setDifficulty}
+          storageError={storageError}
+          onSelectDifficulty={handleSelectDifficulty}
           onOpenRoster={() => setRosterModalOpen(true)}
           onStartGame={() => handleStartGame()}
           onResumeGame={handleResumeGame}
@@ -860,6 +932,9 @@ export default function App() {
           nextPriceFetchInSec={nextPriceFetchInSec}
           onFetchLivePrices={handleManualFetchLivePrices}
           onChangePriceFeed={handleChangePriceFeed}
+          lastSavedAt={lastSavedAt}
+          storageError={storageError}
+          onManualSave={handleManualSave}
         />
       )}
 

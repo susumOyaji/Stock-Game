@@ -10,6 +10,7 @@ interface TitleScreenProps {
   roster: StockDefinition[];
   highScore: SavedHighScore | null;
   savedGame: SavedGameSnapshot | null;
+  storageError?: string | null;
   onSelectDifficulty: (d: Difficulty) => void;
   onOpenRoster: () => void;
   onStartGame: () => void;
@@ -22,6 +23,7 @@ export function TitleScreen({
   roster,
   highScore,
   savedGame,
+  storageError,
   onSelectDifficulty,
   onOpenRoster,
   onStartGame,
@@ -86,6 +88,16 @@ export function TitleScreen({
               <p className="text-[15px] leading-[1.75] text-[#4E545C] max-w-[44ch] mb-6">
                 各銘柄にマッチする最新ニュースを手掛かりに売買を続ける株式シミュレーションです。タイム制限はなく、全ての保有銘柄に損切りフラグが点灯した時点でゲームセットとなります。
               </p>
+
+              {storageError && (
+                <div
+                  role="alert"
+                  className="mb-4 px-3.5 py-2.5 rounded-lg bg-[#A47A29]/[0.08] border border-[#A47A29]/45 text-xs text-[#8F681D] leading-relaxed"
+                >
+                  <span className="font-bold mr-1">保存注意:</span>
+                  {storageError}
+                </div>
+              )}
 
               {savedGame && (() => {
                 const st = savedGame.state;

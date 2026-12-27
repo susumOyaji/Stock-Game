@@ -23,6 +23,14 @@ import {
   StockState,
 } from './types';
 
+import {
+  StorageErrorCode,
+  StorageWriteResult,
+  safeGetItem,
+  safeRemoveItem,
+  safeSetItem,
+} from './storage';
+
 const HIGH_SCORE_KEY = 'kabu_quest_high_score_v1';
 const SAVED_GAME_KEY = 'kabu_quest_saved_game_v1';
 
@@ -32,57 +40,327 @@ export interface SavedGameSnapshot {
   state: GameState;
 }
 
-export function clearSavedGameState(): void {
-  try {
-    localStorage.removeItem(SAVED_GAME_KEY);
-  } catch {
-    // Ignore storage errors
-  }
+export interface SaveGameOutcome {
+  snapshot: SavedGameSnapshot | null;
+  result: StorageWriteResult;
+  compacted?: boolean;
 }
 
-export function saveGameState(state: GameState): SavedGameSnapshot | null {
+export interface LoadGameOutcome {
+  snapshot: SavedGameSnapshot | null;
+  errorCode?: StorageErrorCode;
+  message?: string;
+}
+
+function finiteOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function finiteNumberList(list: unknown, fallback: number[]): number[] {
+  if (!Array.isArray(list)) return fallback;
+  const cleaned = list
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+    .slice(-MAX_HISTORY_POINTS);
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+function isValidStockDefinition(def: unknown): def is StockDefinition {
+  if (!def || typeof def !== 'object') return false;
+  const d = def as Partial<StockDefinition>;
+  return (
+    typeof d.id === 'string' &&
+    d.id.length > 0 &&
+    typeof d.name === 'string' &&
+    d.name.length > 0 &&
+    typeof d.ticker === 'string' &&
+    typeof d.basePrice === 'number' &&
+    Number.isFinite(d.basePrice) &&
+    d.basePrice > 0
+  );
+}
+
+function normalizeMarketBenchmarks(raw: unknown): MarketBenchmarks | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const rec = raw as Record<string, unknown>;
+  const out: MarketBenchmarks = {};
+  for (const key of ['nikkei', 'sp500'] as const) {
+    const item = rec[key];
+    if (!item || typeof item !== 'object') continue;
+    const q = item as Record<string, unknown>;
+    if (
+      typeof q.label === 'string' &&
+      typeof q.symbol === 'string' &&
+      typeof q.price === 'number' &&
+      Number.isFinite(q.price) &&
+      typeof q.changePct === 'number' &&
+      Number.isFinite(q.changePct)
+    ) {
+      out[key] = {
+        label: q.label,
+        symbol: q.symbol,
+        price: q.price,
+        changePct: q.changePct,
+        updatedAt: typeof q.updatedAt === 'string' ? q.updatedAt : '',
+      };
+    }
+  }
+  return out.nikkei || out.sp500 ? out : undefined;
+}
+
+function pruneStockNews(
+  stockNews: GameState['stockNews'] | undefined,
+  defs: StockDefinition[],
+  maxPerStock = 3
+): GameState['stockNews'] {
+  if (!stockNews || typeof stockNews !== 'object') return {};
+  const activeIds = new Set(defs.map((d) => d.id));
+  const out: GameState['stockNews'] = {};
+  for (const [id, list] of Object.entries(stockNews)) {
+    if (!activeIds.has(id) || !Array.isArray(list)) continue;
+    const trimmed = list
+      .filter((item) => item && typeof item === 'object' && typeof item.title === 'string')
+      .slice(0, maxPerStock);
+    if (trimmed.length > 0) {
+      out[id] = trimmed;
+    }
+  }
+  return out;
+}
+
+function compactStateForStorage(state: GameState, dropNews = false): GameState {
+  const safeDefs = state.stockDefinitions.filter(isValidStockDefinition);
+  const safeStocks: Record<string, StockState> = {};
+  for (const def of safeDefs) {
+    const raw = state.stocks[def.id];
+    const safePrice = Math.max(1, finiteOr(raw?.price, def.basePrice));
+    safeStocks[def.id] = {
+      id: def.id,
+      price: safePrice,
+      prevPrice: Math.max(1, finiteOr(raw?.prevPrice, safePrice)),
+      history: finiteNumberList(raw?.history, [safePrice]),
+      shares: Math.max(0, Math.floor(finiteOr(raw?.shares, 0))),
+      avgCost: Math.max(0, finiteOr(raw?.avgCost, 0)),
+      avgCostUsd:
+        typeof raw?.avgCostUsd === 'number' && Number.isFinite(raw.avgCostUsd) && raw.avgCostUsd > 0
+          ? raw.avgCostUsd
+          : undefined,
+      lastChangePct: finiteOr(raw?.lastChangePct, 0),
+      nativePrice:
+        typeof raw?.nativePrice === 'number' && Number.isFinite(raw.nativePrice)
+          ? raw.nativePrice
+          : undefined,
+      nativeCurrency:
+        raw?.nativeCurrency === 'USD' || raw?.nativeCurrency === 'JPY'
+          ? raw.nativeCurrency
+          : undefined,
+      marketChangePct:
+        typeof raw?.marketChangePct === 'number' && Number.isFinite(raw.marketChangePct)
+          ? raw.marketChangePct
+          : undefined,
+      quoteUrl: typeof raw?.quoteUrl === 'string' ? raw.quoteUrl : undefined,
+      quoteSource: typeof raw?.quoteSource === 'string' ? raw.quoteSource : undefined,
+      priceUpdatedAt: typeof raw?.priceUpdatedAt === 'string' ? raw.priceUpdatedAt : undefined,
+    };
+  }
+  const initialCash = Math.max(
+    1,
+    finiteOr(state.initialCash, DIFFICULTY_CONFIG[state.difficulty]?.initialCash ?? 3000000)
+  );
+  const safeCash = Math.max(0, finiteOr(state.cash, initialCash));
+  return {
+    ...state,
+    cash: safeCash,
+    initialCash,
+    targetAssets: Math.max(initialCash, finiteOr(state.targetAssets, initialCash * TARGET_MULTIPLIER)),
+    tickCount: Math.max(0, Math.floor(finiteOr(state.tickCount, 0))),
+    tradeCount: Math.max(0, Math.floor(finiteOr(state.tradeCount, 0))),
+    totalRealizedProfit: finiteOr(state.totalRealizedProfit, 0),
+    bestSingleTradeProfit: finiteOr(state.bestSingleTradeProfit, 0),
+    maxDrawdownPct: Math.max(0, finiteOr(state.maxDrawdownPct, 0)),
+    peakAssets: Math.max(0, finiteOr(state.peakAssets, initialCash)),
+    benchmarkValue: Math.max(0, finiteOr(state.benchmarkValue, initialCash)),
+    cashOnlyValue: Math.max(0, finiteOr(state.cashOnlyValue, initialCash)),
+    usdJpyRate:
+      typeof state.usdJpyRate === 'number' && Number.isFinite(state.usdJpyRate) && state.usdJpyRate > 0
+        ? state.usdJpyRate
+        : null,
+    marketBenchmarks: normalizeMarketBenchmarks(state.marketBenchmarks),
+    stockDefinitions: safeDefs,
+    stocks: safeStocks,
+    currentEvent: LOADING_NEWS_EVENT,
+    realNewsEvents: [],
+    upcomingEventPoolIds: [],
+    stockNews: dropNews ? {} : pruneStockNews(state.stockNews, safeDefs, 3),
+    realNewsSources: dropNews
+      ? []
+      : Array.isArray(state.realNewsSources)
+        ? state.realNewsSources.slice(0, 12)
+        : [],
+    tradeLog: Array.isArray(state.tradeLog) ? state.tradeLog.slice(0, 30) : [],
+    assetHistory: finiteNumberList(state.assetHistory, [safeCash]),
+    benchmarkHistory: finiteNumberList(state.benchmarkHistory, [initialCash]),
+  };
+}
+
+export function clearSavedGameState(): StorageWriteResult {
+  return safeRemoveItem(SAVED_GAME_KEY);
+}
+
+export function saveGameStateWithResult(state: GameState): SaveGameOutcome {
   if (state.screen !== 'PLAYING' || state.goalAchieved) {
-    clearSavedGameState();
-    return null;
+    const rm = clearSavedGameState();
+    return { snapshot: null, result: rm };
+  }
+
+  const savedAt = new Date().toISOString();
+  const compactState = compactStateForStorage(state, false);
+  if (compactState.stockDefinitions.length === 0) {
+    return {
+      snapshot: null,
+      result: {
+        ok: false,
+        errorCode: 'unknown',
+        message: '有効な銘柄データが見つからないため保存をスキップしました。',
+      },
+    };
   }
 
   const snapshot: SavedGameSnapshot = {
     version: 1,
-    savedAt: new Date().toISOString(),
-    state,
+    savedAt,
+    state: compactState,
   };
 
+  let serialized: string;
   try {
-    localStorage.setItem(SAVED_GAME_KEY, JSON.stringify(snapshot));
-    return snapshot;
+    serialized = JSON.stringify(snapshot);
   } catch {
-    return null;
+    return {
+      snapshot: null,
+      result: {
+        ok: false,
+        errorCode: 'unknown',
+        message: '保存データの変換に失敗しました。',
+      },
+    };
   }
+
+  const write = safeSetItem(SAVED_GAME_KEY, serialized);
+  if (write.ok) {
+    return { snapshot, result: write };
+  }
+
+  // Automatic quota recovery: retry without heavy cached RSS news
+  if (write.errorCode === 'quota') {
+    const slimSnapshot: SavedGameSnapshot = {
+      version: 1,
+      savedAt,
+      state: compactStateForStorage(state, true),
+    };
+    const slimWrite = safeSetItem(SAVED_GAME_KEY, JSON.stringify(slimSnapshot));
+    if (slimWrite.ok) {
+      return { snapshot: slimSnapshot, result: slimWrite, compacted: true };
+    }
+    return { snapshot: null, result: slimWrite };
+  }
+
+  return { snapshot: null, result: write };
 }
 
-export function loadSavedGameState(): SavedGameSnapshot | null {
+export function saveGameState(state: GameState): SavedGameSnapshot | null {
+  return saveGameStateWithResult(state).snapshot;
+}
+
+export function loadSavedGameStateWithStatus(): LoadGameOutcome {
+  const read = safeGetItem(SAVED_GAME_KEY);
+  if (!read.ok) {
+    return { snapshot: null, errorCode: read.errorCode, message: read.message };
+  }
+  if (!read.value) {
+    return { snapshot: null };
+  }
+
   try {
-    const raw = localStorage.getItem(SAVED_GAME_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<SavedGameSnapshot>;
-    const st = parsed?.state;
-    if (
-      parsed?.version !== 1 ||
-      typeof parsed.savedAt !== 'string' ||
-      !st ||
-      st.screen !== 'PLAYING' ||
-      st.goalAchieved ||
-      !Array.isArray(st.stockDefinitions) ||
-      st.stockDefinitions.length === 0 ||
-      typeof st.cash !== 'number' ||
-      typeof st.tickCount !== 'number' ||
-      !st.stocks ||
-      typeof st.stocks !== 'object'
-    ) {
-      clearSavedGameState();
-      return null;
+    const parsed = JSON.parse(read.value) as Partial<SavedGameSnapshot>;
+    const st = parsed?.state as Partial<GameState> | undefined;
+    if (!parsed || parsed.version !== 1 || !st || typeof st !== 'object') {
+      return {
+        snapshot: null,
+        errorCode: 'parse',
+        message: '保存データの形式が古いか破損しているため読み込めませんでした。',
+      };
     }
-    // Normalize older snapshots that may still contain removed dividend fields/skills/quests
+
+    if (st.screen === 'GAME_OVER' || st.goalAchieved) {
+      clearSavedGameState();
+      return { snapshot: null };
+    }
+
+    const validDefs = Array.isArray(st.stockDefinitions)
+      ? st.stockDefinitions.filter(isValidStockDefinition)
+      : [];
+    if (validDefs.length === 0) {
+      return {
+        snapshot: null,
+        errorCode: 'parse',
+        message: '保存データ内の銘柄情報が読み込めませんでした。',
+      };
+    }
+
+    const rawDifficulty = st.difficulty;
+    const difficulty: Difficulty =
+      rawDifficulty === 'beginner' || rawDifficulty === 'standard' || rawDifficulty === 'hard'
+        ? rawDifficulty
+        : 'standard';
+    const priceFeedMode: PriceFeedMode = st.priceFeedMode === 'sim' ? 'sim' : 'yahoo';
+    const validIntervals: PriceFetchIntervalSec[] = [0, 15, 30, 60, 300];
+    const priceFetchIntervalSec: PriceFetchIntervalSec = validIntervals.includes(
+      st.priceFetchIntervalSec as PriceFetchIntervalSec
+    )
+      ? (st.priceFetchIntervalSec as PriceFetchIntervalSec)
+      : 30;
+
+    const rawStocks =
+      st.stocks && typeof st.stocks === 'object' && !Array.isArray(st.stocks)
+        ? (st.stocks as Record<string, Partial<StockState>>)
+        : {};
+    const stocks: Record<string, StockState> = {};
+    for (const def of validDefs) {
+      const s = rawStocks[def.id];
+      const safePrice = Math.max(1, finiteOr(s?.price, def.basePrice));
+      stocks[def.id] = {
+        id: def.id,
+        price: safePrice,
+        prevPrice: Math.max(1, finiteOr(s?.prevPrice, safePrice)),
+        history: finiteNumberList(s?.history, [safePrice]),
+        shares: Math.max(0, Math.floor(finiteOr(s?.shares, 0))),
+        avgCost: Math.max(0, finiteOr(s?.avgCost, 0)),
+        avgCostUsd:
+          typeof s?.avgCostUsd === 'number' && Number.isFinite(s.avgCostUsd) && s.avgCostUsd > 0
+            ? s.avgCostUsd
+            : undefined,
+        lastChangePct: finiteOr(s?.lastChangePct, 0),
+        nativePrice:
+          typeof s?.nativePrice === 'number' && Number.isFinite(s.nativePrice)
+            ? s.nativePrice
+            : undefined,
+        nativeCurrency:
+          s?.nativeCurrency === 'USD' || s?.nativeCurrency === 'JPY'
+            ? s.nativeCurrency
+            : undefined,
+        marketChangePct:
+          typeof s?.marketChangePct === 'number' && Number.isFinite(s.marketChangePct)
+            ? s.marketChangePct
+            : undefined,
+        quoteUrl: typeof s?.quoteUrl === 'string' ? s.quoteUrl : undefined,
+        quoteSource: typeof s?.quoteSource === 'string' ? s.quoteSource : undefined,
+        priceUpdatedAt: typeof s?.priceUpdatedAt === 'string' ? s.priceUpdatedAt : undefined,
+      };
+    }
+
+    const defaultInitialCash = DIFFICULTY_CONFIG[difficulty].initialCash;
+    const initialCash = Math.max(1, finiteOr(st.initialCash, defaultInitialCash));
+    const cash = Math.max(0, finiteOr(st.cash, initialCash));
     const safeEventTicks =
       typeof st.eventTicksLeft === 'number' &&
       Number.isFinite(st.eventTicksLeft) &&
@@ -90,23 +368,79 @@ export function loadSavedGameState(): SavedGameSnapshot | null {
       st.eventTicksLeft <= REALTIME_EVENT_TICKS
         ? Math.floor(st.eventTicksLeft)
         : REALTIME_EVENT_TICKS;
+    const savedAt =
+      typeof parsed.savedAt === 'string' && !Number.isNaN(new Date(parsed.savedAt).getTime())
+        ? parsed.savedAt
+        : new Date().toISOString();
+
+    const restoredState: GameState = {
+      screen: 'PLAYING',
+      mode: 'realtime',
+      difficulty,
+      turn: Math.max(1, Math.floor(finiteOr(st.turn, 1))),
+      tickCount: Math.max(0, Math.floor(finiteOr(st.tickCount, 0))),
+      paused: Boolean(st.paused),
+      speed: 1,
+      eventTicksLeft: safeEventTicks,
+      eventDurationTicks: REALTIME_EVENT_TICKS,
+      priceFeedMode,
+      priceFetchIntervalSec,
+      lastPricesFetchedAt:
+        typeof st.lastPricesFetchedAt === 'string' ? st.lastPricesFetchedAt : null,
+      usdJpyRate:
+        typeof st.usdJpyRate === 'number' && Number.isFinite(st.usdJpyRate) && st.usdJpyRate > 0
+          ? st.usdJpyRate
+          : null,
+      marketBenchmarks: normalizeMarketBenchmarks(st.marketBenchmarks),
+      cash,
+      initialCash,
+      targetAssets: Math.max(initialCash, finiteOr(st.targetAssets, initialCash * TARGET_MULTIPLIER)),
+      goalAchieved: false,
+      goalAchievedAtTicks: null,
+      gameOverReason: null,
+      stockDefinitions: validDefs,
+      stocks,
+      currentEvent: LOADING_NEWS_EVENT,
+      upcomingEventPoolIds: [],
+      realNewsEvents: [],
+      realNewsSources: Array.isArray(st.realNewsSources) ? st.realNewsSources.slice(0, 12) : [],
+      realNewsFetchedAt: typeof st.realNewsFetchedAt === 'string' ? st.realNewsFetchedAt : null,
+      stockNews: pruneStockNews(st.stockNews, validDefs, 3),
+      tradeLog: Array.isArray(st.tradeLog) ? st.tradeLog.slice(0, 30) : [],
+      assetHistory: finiteNumberList(st.assetHistory, [cash]),
+      benchmarkHistory: finiteNumberList(st.benchmarkHistory, [initialCash]),
+      benchmarkValue: Math.max(0, finiteOr(st.benchmarkValue, initialCash)),
+      cashOnlyValue: Math.max(0, finiteOr(st.cashOnlyValue, initialCash)),
+      totalRealizedProfit: finiteOr(st.totalRealizedProfit, 0),
+      bestSingleTradeProfit: finiteOr(st.bestSingleTradeProfit, 0),
+      maxDrawdownPct: Math.max(0, finiteOr(st.maxDrawdownPct, 0)),
+      peakAssets: Math.max(0, finiteOr(st.peakAssets, initialCash)),
+      survivedCrash: Boolean(st.survivedCrash),
+      distinctSectorsPeak: Math.max(0, Math.floor(finiteOr(st.distinctSectorsPeak, 0))),
+      tradeCount: Math.max(0, Math.floor(finiteOr(st.tradeCount, 0))),
+      lastSummary: typeof st.lastSummary === 'string' ? st.lastSummary : null,
+      toastMessage: typeof st.toastMessage === 'string' ? st.toastMessage : '',
+      muted: Boolean(st.muted),
+    };
+
     return {
-      version: 1,
-      savedAt: parsed.savedAt,
-      state: {
-        ...st,
-        mode: 'realtime',
-        currentEvent: LOADING_NEWS_EVENT,
-        realNewsEvents: [],
-        upcomingEventPoolIds: [],
-        eventTicksLeft: safeEventTicks,
-        eventDurationTicks: REALTIME_EVENT_TICKS,
+      snapshot: {
+        version: 1,
+        savedAt,
+        state: restoredState,
       },
     };
   } catch {
-    clearSavedGameState();
-    return null;
+    return {
+      snapshot: null,
+      errorCode: 'parse',
+      message: '保存データの解析に失敗しました。新しく開始すると上書き保存されます。',
+    };
   }
+}
+
+export function loadSavedGameState(): SavedGameSnapshot | null {
+  return loadSavedGameStateWithStatus().snapshot;
 }
 
 export function formatYen(value: number): string {
@@ -130,10 +464,42 @@ export function formatSignedPct(pct: number): string {
 }
 
 export function loadHighScore(): SavedHighScore | null {
+  const read = safeGetItem(HIGH_SCORE_KEY);
+  if (!read.ok || !read.value) return null;
   try {
-    const raw = localStorage.getItem(HIGH_SCORE_KEY);
-    if (!raw) return null;
-    return JSON.parse(raw) as SavedHighScore;
+    const parsed = JSON.parse(read.value) as Partial<SavedHighScore>;
+    if (
+      !parsed ||
+      typeof parsed.bestTotalAssets !== 'number' ||
+      !Number.isFinite(parsed.bestTotalAssets)
+    ) {
+      return null;
+    }
+    return {
+      bestTotalAssets: parsed.bestTotalAssets,
+      bestReturnPct: finiteOr(parsed.bestReturnPct, 0),
+      bestRank:
+        parsed.bestRank === 'S' ||
+        parsed.bestRank === 'A' ||
+        parsed.bestRank === 'B' ||
+        parsed.bestRank === 'C'
+          ? parsed.bestRank
+          : 'C',
+      bestDifficulty:
+        parsed.bestDifficulty === 'beginner' ||
+        parsed.bestDifficulty === 'standard' ||
+        parsed.bestDifficulty === 'hard'
+          ? parsed.bestDifficulty
+          : 'standard',
+      bestMode: 'realtime',
+      bestClearSeconds:
+        typeof parsed.bestClearSeconds === 'number' && Number.isFinite(parsed.bestClearSeconds)
+          ? parsed.bestClearSeconds
+          : null,
+      bestClearDifficulty: parsed.bestClearDifficulty,
+      tenXClearCount: finiteOr(parsed.tenXClearCount, 0),
+      gamesPlayed: Math.max(0, Math.floor(finiteOr(parsed.gamesPlayed, 0))),
+    };
   } catch {
     return null;
   }
@@ -145,7 +511,9 @@ export function saveHighScore(state: GameState): SavedHighScore {
   const returnPct =
     summary.acquisitionCost > 0
       ? summary.returnPct * 100
-      : ((totalAssets - state.initialCash) / state.initialCash) * 100;
+      : state.initialCash > 0
+        ? ((totalAssets - state.initialCash) / state.initialCash) * 100
+        : 0;
   const rank = computeFinalRank(state).grade;
   const existing = loadHighScore();
 
@@ -162,11 +530,7 @@ export function saveHighScore(state: GameState): SavedHighScore {
     gamesPlayed: (existing?.gamesPlayed ?? 0) + 1,
   };
 
-  try {
-    localStorage.setItem(HIGH_SCORE_KEY, JSON.stringify(updated));
-  } catch {
-    // Ignore storage quota errors
-  }
+  safeSetItem(HIGH_SCORE_KEY, JSON.stringify(updated));
 
   return updated;
 }
@@ -1063,9 +1427,13 @@ export function applyRealNewsDeck(
   const nextState: GameState = {
     ...state,
     realNewsEvents: [],
-    realNewsSources: sources,
+    realNewsSources: sources.slice(0, 12),
     realNewsFetchedAt: fetchedAt,
-    stockNews: stockNews ? { ...state.stockNews, ...stockNews } : state.stockNews,
+    stockNews: pruneStockNews(
+      stockNews ? { ...state.stockNews, ...stockNews } : state.stockNews,
+      state.stockDefinitions,
+      4
+    ),
     currentEvent: LOADING_NEWS_EVENT,
     eventTicksLeft: REALTIME_EVENT_TICKS,
     eventDurationTicks: REALTIME_EVENT_TICKS,
