@@ -80,12 +80,19 @@ export interface LivePriceQuote {
   updatedAt: string;
 }
 
+export interface MarketBenchmarkPoint {
+  timeLabel: string;
+  price: number;
+  changePct: number; // decimal e.g. -0.024 = -2.4%
+}
+
 export interface MarketBenchmarkQuote {
   symbol: string;
   label: string;
   price: number;
   changePct: number; // decimal e.g. -0.024 = -2.4%
   updatedAt: string;
+  history?: MarketBenchmarkPoint[];
 }
 
 export interface MarketBenchmarks {

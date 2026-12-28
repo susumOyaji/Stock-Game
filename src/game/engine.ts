@@ -13,6 +13,8 @@ import {
   GameState,
   GroundedSource,
   LivePriceQuote,
+  MarketBenchmarkPoint,
+  MarketBenchmarkQuote,
   MarketBenchmarks,
   MarketEvent,
   PriceFeedMode,
@@ -79,6 +81,29 @@ function isValidStockDefinition(def: unknown): def is StockDefinition {
   );
 }
 
+function normalizeBenchmarkHistory(raw: unknown): MarketBenchmarkPoint[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: MarketBenchmarkPoint[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const p = item as Record<string, unknown>;
+    if (
+      typeof p.timeLabel === 'string' &&
+      typeof p.price === 'number' &&
+      Number.isFinite(p.price) &&
+      typeof p.changePct === 'number' &&
+      Number.isFinite(p.changePct)
+    ) {
+      out.push({
+        timeLabel: p.timeLabel.slice(0, 12),
+        price: p.price,
+        changePct: p.changePct,
+      });
+    }
+  }
+  return out.length > 0 ? out.slice(-MAX_HISTORY_POINTS) : undefined;
+}
+
 function normalizeMarketBenchmarks(raw: unknown): MarketBenchmarks | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const rec = raw as Record<string, unknown>;
@@ -95,16 +120,61 @@ function normalizeMarketBenchmarks(raw: unknown): MarketBenchmarks | undefined {
       typeof q.changePct === 'number' &&
       Number.isFinite(q.changePct)
     ) {
+      const history = normalizeBenchmarkHistory(q.history);
       out[key] = {
         label: q.label,
         symbol: q.symbol,
         price: q.price,
         changePct: q.changePct,
         updatedAt: typeof q.updatedAt === 'string' ? q.updatedAt : '',
+        ...(history ? { history } : {}),
       };
     }
   }
   return out.nikkei || out.sp500 ? out : undefined;
+}
+
+function mergeBenchmarkQuote(
+  prev: MarketBenchmarkQuote | undefined,
+  next: MarketBenchmarkQuote | undefined,
+  fetchedAt: string
+): MarketBenchmarkQuote | undefined {
+  if (!next) return prev;
+  if (Array.isArray(next.history) && next.history.length >= 2) {
+    return {
+      ...next,
+      history: next.history.slice(-MAX_HISTORY_POINTS),
+    };
+  }
+  let timeLabel = '';
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Tokyo',
+      month: 'numeric',
+      day: 'numeric',
+    }).formatToParts(new Date(fetchedAt));
+    const m = parts.find((p) => p.type === 'month')?.value;
+    const d = parts.find((p) => p.type === 'day')?.value;
+    timeLabel = m && d ? `${m}/${d}` : fetchedAt.slice(5, 10).replace('-', '/');
+  } catch {
+    timeLabel = fetchedAt.slice(5, 10).replace('-', '/');
+  }
+  const latestPoint: MarketBenchmarkPoint = next.history?.[next.history.length - 1] ?? {
+    timeLabel,
+    price: next.price,
+    changePct: next.changePct,
+  };
+  const baseHistory = Array.isArray(prev?.history) ? [...prev.history] : [];
+  const last = baseHistory[baseHistory.length - 1];
+  if (last && last.timeLabel === latestPoint.timeLabel) {
+    baseHistory[baseHistory.length - 1] = latestPoint;
+  } else {
+    baseHistory.push(latestPoint);
+  }
+  return {
+    ...next,
+    history: baseHistory.slice(-MAX_HISTORY_POINTS),
+  };
 }
 
 function pruneStockNews(
@@ -1276,12 +1346,27 @@ export function applyLivePrices(
 
   if (updatedCount === 0) return state;
 
+  const mergedBenchmarks: MarketBenchmarks | null | undefined = options?.benchmarks
+    ? {
+        nikkei: mergeBenchmarkQuote(
+          state.marketBenchmarks?.nikkei,
+          options.benchmarks.nikkei,
+          fetchedAt
+        ),
+        sp500: mergeBenchmarkQuote(
+          state.marketBenchmarks?.sp500,
+          options.benchmarks.sp500,
+          fetchedAt
+        ),
+      }
+    : state.marketBenchmarks;
+
   const updatedState: GameState = {
     ...state,
     stocks: nextStocks,
     lastPricesFetchedAt: fetchedAt,
     usdJpyRate: usdJpyRate ?? state.usdJpyRate,
-    marketBenchmarks: options?.benchmarks ?? state.marketBenchmarks,
+    marketBenchmarks: mergedBenchmarks,
     toastMessage: `Yahoo!ファイナンス Japan から現在価格を更新しました（${updatedCount}銘柄）`,
   };
 

@@ -17,6 +17,8 @@ import {
 import type {
   GroundedSource,
   LivePriceQuote,
+  MarketBenchmarkPoint,
+  MarketBenchmarkQuote,
   SectorId,
   StockNewsItem,
 } from './src/game/types.ts';
@@ -49,7 +51,14 @@ interface StockLookupResult {
 
 const lookupCache = new Map<string, { timestamp: number; data: StockLookupResult }>();
 const liveQuoteCache = new Map<string, { timestamp: number; data: Omit<LivePriceQuote, 'stockId'> }>();
+const benchmarkCache = new Map<string, { timestamp: number; data: MarketBenchmarkQuote }>();
+const stockDailyCache = new Map<
+  string,
+  { timestamp: number; data: { currency: string; points: Array<{ timeLabel: string; price: number; nativePrice: number }> } }
+>();
 const LIVE_QUOTE_CACHE_TTL_MS = 10 * 1000;
+const BENCHMARK_CACHE_TTL_MS = 30 * 1000;
+const STOCK_DAILY_CACHE_TTL_MS = 5 * 60 * 1000;
 let usdJpyCache: { timestamp: number; rate: number } | null = null;
 const FX_CACHE_TTL_MS = 60 * 1000;
 
@@ -199,6 +208,154 @@ async function scrapeYahooJpQuote(
   } finally {
     clearTimeout(timer);
   }
+}
+
+function formatDateLabelInTz(unixSec: number, timeZone: string): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      month: 'numeric',
+      day: 'numeric',
+    }).formatToParts(new Date(unixSec * 1000));
+    const m = parts.find((p) => p.type === 'month')?.value;
+    const d = parts.find((p) => p.type === 'day')?.value;
+    if (m && d) return `${m}/${d}`;
+  } catch {
+    // fallback below
+  }
+  const date = new Date(unixSec * 1000);
+  return `${date.getMonth() + 1}/${date.getDate()}`;
+}
+
+async function fetchYahooBenchmarkQuote(
+  symbol: string,
+  label: string,
+  nowIso: string
+): Promise<MarketBenchmarkQuote | null> {
+  const data = await fetchJsonWithTimeout<{
+    chart?: {
+      result?: Array<{
+        meta?: {
+          regularMarketPrice?: number;
+          chartPreviousClose?: number;
+          previousClose?: number;
+          regularMarketTime?: number;
+          exchangeTimezoneName?: string;
+        };
+        timestamp?: number[];
+        indicators?: {
+          quote?: Array<{ close?: Array<number | null> }>;
+        };
+      }>;
+    };
+  }>(
+    `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=2mo&interval=1d`,
+    5000
+  );
+  const result = data?.chart?.result?.[0];
+  const meta = result?.meta;
+  const nativePrice = meta?.regularMarketPrice;
+  if (typeof nativePrice !== 'number' || !Number.isFinite(nativePrice) || nativePrice <= 0) {
+    return null;
+  }
+
+  const timeZone =
+    typeof meta?.exchangeTimezoneName === 'string' && meta.exchangeTimezoneName
+      ? meta.exchangeTimezoneName
+      : symbol === '^N225'
+        ? 'Asia/Tokyo'
+        : 'America/New_York';
+
+  const rawTimestamps = Array.isArray(result?.timestamp) ? result.timestamp : [];
+  const rawCloses = Array.isArray(result?.indicators?.quote?.[0]?.close)
+    ? result.indicators.quote[0].close
+    : [];
+
+  // Deduplicate by trading-day date label in the exchange timezone
+  const dailyBars: Array<{ timeLabel: string; price: number }> = [];
+  const len = Math.min(rawTimestamps.length, rawCloses.length);
+  for (let i = 0; i < len; i++) {
+    const ts = rawTimestamps[i];
+    const close = rawCloses[i];
+    if (
+      typeof ts === 'number' &&
+      Number.isFinite(ts) &&
+      typeof close === 'number' &&
+      Number.isFinite(close) &&
+      close > 0
+    ) {
+      const dateLabel = formatDateLabelInTz(ts, timeZone);
+      const roundedPrice = Number(close.toFixed(2));
+      const last = dailyBars[dailyBars.length - 1];
+      if (last && last.timeLabel === dateLabel) {
+        dailyBars[dailyBars.length - 1] = { timeLabel: dateLabel, price: roundedPrice };
+      } else {
+        dailyBars.push({ timeLabel: dateLabel, price: roundedPrice });
+      }
+    }
+  }
+
+  const latestTimeSec =
+    typeof meta?.regularMarketTime === 'number' && Number.isFinite(meta.regularMarketTime)
+      ? meta.regularMarketTime
+      : Math.floor(Date.now() / 1000);
+  const latestDateLabel = formatDateLabelInTz(latestTimeSec, timeZone);
+  const latestRoundedPrice = Number(nativePrice.toFixed(2));
+  if (dailyBars.length === 0) {
+    dailyBars.push({ timeLabel: latestDateLabel, price: latestRoundedPrice });
+  } else {
+    const last = dailyBars[dailyBars.length - 1];
+    if (last.timeLabel === latestDateLabel) {
+      dailyBars[dailyBars.length - 1] = { timeLabel: latestDateLabel, price: latestRoundedPrice };
+    } else {
+      dailyBars.push({ timeLabel: latestDateLabel, price: latestRoundedPrice });
+    }
+  }
+
+  const allPoints: MarketBenchmarkPoint[] = [];
+  for (let i = 1; i < dailyBars.length; i++) {
+    const prevClose = dailyBars[i - 1].price;
+    const bar = dailyBars[i];
+    if (prevClose > 0) {
+      allPoints.push({
+        timeLabel: bar.timeLabel,
+        price: bar.price,
+        changePct: Number(((bar.price - prevClose) / prevClose).toFixed(6)),
+      });
+    }
+  }
+
+  const fallbackPrev = meta?.previousClose ?? meta?.chartPreviousClose;
+  if (
+    allPoints.length === 0 &&
+    typeof fallbackPrev === 'number' &&
+    Number.isFinite(fallbackPrev) &&
+    fallbackPrev > 0
+  ) {
+    allPoints.push({
+      timeLabel: latestDateLabel,
+      price: latestRoundedPrice,
+      changePct: Number(((nativePrice - fallbackPrev) / fallbackPrev).toFixed(6)),
+    });
+  }
+
+  const MAX_DAYS = 30;
+  const history = allPoints.slice(-MAX_DAYS);
+  const latestChangePct =
+    history.length > 0
+      ? history[history.length - 1].changePct
+      : typeof fallbackPrev === 'number' && Number.isFinite(fallbackPrev) && fallbackPrev > 0
+        ? Number(((nativePrice - fallbackPrev) / fallbackPrev).toFixed(6))
+        : 0;
+
+  return {
+    symbol,
+    label,
+    price: latestRoundedPrice,
+    changePct: latestChangePct,
+    updatedAt: nowIso,
+    history,
+  };
 }
 
 async function fetchYahooChartQuote(
@@ -431,41 +588,15 @@ async function startServer() {
       return sym ? !sym.endsWith('.T') && !/^[0-9]{7}[A-Z0-9]$/.test(sym) : false;
     });
     const fetchBenchmarks = async () => {
-      const fetchOne = async (sym: string, label: string) => {
-        const cacheKey = `benchmark:${sym}`;
-        const cached = liveQuoteCache.get(cacheKey);
-        if (!forceRefresh && cached && Date.now() - cached.timestamp < 30_000) {
-          return {
-            symbol: sym,
-            label,
-            price: cached.data.nativePrice,
-            changePct: cached.data.changePct,
-            updatedAt: cached.data.updatedAt,
-          };
+      const fetchOne = async (sym: string, label: string): Promise<MarketBenchmarkQuote | null> => {
+        const cached = benchmarkCache.get(sym);
+        if (!forceRefresh && cached && Date.now() - cached.timestamp < BENCHMARK_CACHE_TTL_MS) {
+          return cached.data;
         }
-        const q = await fetchYahooChartQuote(sym);
-        if (!q || typeof q.changePct !== 'number') return null;
-        liveQuoteCache.set(cacheKey, {
-          timestamp: Date.now(),
-          data: {
-            symbol: sym,
-            priceJpy: q.nativePrice,
-            nativePrice: q.nativePrice,
-            currency: q.currency,
-            changeValue: q.changeValue,
-            changePct: q.changePct,
-            source: q.source,
-            sourceUrl: q.sourceUrl,
-            updatedAt: nowIso,
-          },
-        });
-        return {
-          symbol: sym,
-          label,
-          price: Number(q.nativePrice.toFixed(2)),
-          changePct: q.changePct,
-          updatedAt: nowIso,
-        };
+        const quote = await fetchYahooBenchmarkQuote(sym, label, nowIso);
+        if (!quote) return cached?.data ?? null;
+        benchmarkCache.set(sym, { timestamp: Date.now(), data: quote });
+        return quote;
       };
       const [nikkei, sp500] = await Promise.all([
         fetchOne('^N225', '日経平均'),
@@ -560,6 +691,159 @@ async function startServer() {
       quotes,
       errors,
     });
+  });
+
+  app.post('/api/stock-daily-history', async (req, res) => {
+    const forceRefresh = Boolean(req.body?.forceRefresh);
+    const rawStocks: unknown = req.body?.stocks;
+    const targets = Array.isArray(rawStocks)
+      ? rawStocks
+          .slice(0, 16)
+          .map((item) => {
+            const rec = (item ?? {}) as Record<string, unknown>;
+            const id = String(rec.id ?? '').trim().slice(0, 40);
+            const ticker = String(rec.ticker ?? '').trim().slice(0, 20);
+            return id && ticker ? { id, ticker } : null;
+          })
+          .filter((x): x is { id: string; ticker: string } => x !== null)
+      : [];
+
+    if (targets.length === 0) {
+      res.json({ histories: {}, fetchedAt: new Date().toISOString() });
+      return;
+    }
+
+    const resolveChartSymbol = (id: string, ticker: string): string | null => {
+      if (id === 'orukan') return 'ACWI';
+      const normalized = normalizeLookupSymbol(ticker);
+      return normalized ? normalized.symbol : null;
+    };
+
+    const needsFx = targets.some((t) => {
+      const sym = resolveChartSymbol(t.id, t.ticker);
+      return sym ? !sym.endsWith('.T') : false;
+    });
+    const usdJpyRate = needsFx ? await fetchUsdJpyRate(false) : (usdJpyCache?.rate ?? 150);
+
+    const histories: Record<
+      string,
+      { currency: string; points: Array<{ timeLabel: string; price: number; nativePrice: number }> }
+    > = {};
+
+    await Promise.all(
+      targets.map(async (target) => {
+        const symbol = resolveChartSymbol(target.id, target.ticker);
+        if (!symbol) return;
+
+        const cached = stockDailyCache.get(symbol);
+        if (!forceRefresh && cached && Date.now() - cached.timestamp < STOCK_DAILY_CACHE_TTL_MS) {
+          histories[target.id] = cached.data;
+          return;
+        }
+
+        const data = await fetchJsonWithTimeout<{
+          chart?: {
+            result?: Array<{
+              meta?: {
+                currency?: string;
+                regularMarketPrice?: number;
+                regularMarketTime?: number;
+                exchangeTimezoneName?: string;
+              };
+              timestamp?: number[];
+              indicators?: {
+                quote?: Array<{ close?: Array<number | null> }>;
+              };
+            }>;
+          };
+        }>(
+          `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=2mo&interval=1d`,
+          5000
+        );
+
+        const result = data?.chart?.result?.[0];
+        const meta = result?.meta;
+        if (!result || !meta) {
+          if (cached) histories[target.id] = cached.data;
+          return;
+        }
+
+        const currency = (meta.currency ?? (symbol.endsWith('.T') ? 'JPY' : 'USD')).toUpperCase();
+        const fx = currency === 'USD' ? usdJpyRate : 1;
+        const timeZone =
+          typeof meta.exchangeTimezoneName === 'string' && meta.exchangeTimezoneName
+            ? meta.exchangeTimezoneName
+            : symbol.endsWith('.T')
+              ? 'Asia/Tokyo'
+              : 'America/New_York';
+
+        const rawTimestamps = Array.isArray(result.timestamp) ? result.timestamp : [];
+        const rawCloses = Array.isArray(result.indicators?.quote?.[0]?.close)
+          ? result.indicators.quote[0].close
+          : [];
+
+        const deduped: Array<{ timeLabel: string; price: number; nativePrice: number }> = [];
+        const len = Math.min(rawTimestamps.length, rawCloses.length);
+        for (let i = 0; i < len; i++) {
+          const ts = rawTimestamps[i];
+          const close = rawCloses[i];
+          if (
+            typeof ts === 'number' &&
+            Number.isFinite(ts) &&
+            typeof close === 'number' &&
+            Number.isFinite(close) &&
+            close > 0
+          ) {
+            const label = formatDateLabelInTz(ts, timeZone);
+            const pt = {
+              timeLabel: label,
+              nativePrice: Number(close.toFixed(currency === 'JPY' ? 1 : 2)),
+              price: Math.max(1, Math.round(close * fx)),
+            };
+            const last = deduped[deduped.length - 1];
+            if (last && last.timeLabel === label) {
+              deduped[deduped.length - 1] = pt;
+            } else {
+              deduped.push(pt);
+            }
+          }
+        }
+
+        if (
+          typeof meta.regularMarketPrice === 'number' &&
+          Number.isFinite(meta.regularMarketPrice) &&
+          meta.regularMarketPrice > 0
+        ) {
+          const latestTs =
+            typeof meta.regularMarketTime === 'number' && Number.isFinite(meta.regularMarketTime)
+              ? meta.regularMarketTime
+              : Math.floor(Date.now() / 1000);
+          const latestLabel = formatDateLabelInTz(latestTs, timeZone);
+          const latestPt = {
+            timeLabel: latestLabel,
+            nativePrice: Number(meta.regularMarketPrice.toFixed(currency === 'JPY' ? 1 : 2)),
+            price: Math.max(1, Math.round(meta.regularMarketPrice * fx)),
+          };
+          const last = deduped[deduped.length - 1];
+          if (last && last.timeLabel === latestLabel) {
+            deduped[deduped.length - 1] = latestPt;
+          } else {
+            deduped.push(latestPt);
+          }
+        }
+
+        const payload = {
+          currency,
+          points: deduped.slice(-45),
+        };
+        if (payload.points.length > 0) {
+          stockDailyCache.set(symbol, { timestamp: Date.now(), data: payload });
+          histories[target.id] = payload;
+        }
+      })
+    );
+
+    res.json({ histories, fetchedAt: new Date().toISOString() });
   });
 
   app.post('/api/lookup-stock', async (req, res) => {

@@ -1,9 +1,12 @@
 import { type FormEvent, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   ArrowDownRight,
   ArrowLeftRight,
   ArrowUpRight,
   Check,
+  ChevronDown,
+  ChevronUp,
   Clock,
   ExternalLink,
   Flag,
@@ -41,6 +44,7 @@ import {
   PriceFeedMode,
   PriceFetchIntervalSec,
 } from '../game/types';
+import { FlaggedChartStock, MarketSentimentChart } from './MarketSentimentChart';
 import { MiniSparkline, PriceChart } from './PriceChart';
 import { SectorEmblem } from './SectorEmblem';
 
@@ -173,6 +177,7 @@ export function PlayScreen({
   const [sharesDraft, setSharesDraft] = useState('');
   const [sharesError, setSharesError] = useState<string | null>(null);
   const [jpOddLot, setJpOddLot] = useState(false);
+  const [showSentimentChart, setShowSentimentChart] = useState(true);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowClock(new Date()), 1000);
@@ -271,10 +276,13 @@ export function PlayScreen({
           : NaN;
     return Number.isFinite(raw) ? raw : null;
   })();
-  const stopLossCounts = useMemo(() => {
-    if (stopLossPct <= 0) return { flagged: 0, marketDrag: 0 };
+  const stopLossOverview = useMemo(() => {
+    if (stopLossPct <= 0) {
+      return { flagged: 0, marketDrag: 0, flaggedStocks: [] as FlaggedChartStock[] };
+    }
     let flagged = 0;
     let marketDrag = 0;
+    const flaggedStocks: FlaggedChartStock[] = [];
     for (const def of state.stockDefinitions) {
       const st = state.stocks[def.id];
       if (!st) continue;
@@ -283,10 +291,23 @@ export function PlayScreen({
         benchmarks: state.marketBenchmarks,
         marketDropThresholdPct,
       });
-      if (info?.isTriggered) flagged++;
-      else if (info?.isMarketDrag) marketDrag++;
+      if (info?.isTriggered) {
+        flagged++;
+        flaggedStocks.push({
+          id: def.id,
+          ticker: def.ticker,
+          name: def.name,
+          currentPrice: st.price,
+          avgCost: st.avgCost,
+          triggerPrice: info.triggerPrice,
+          diffPctFromCost: info.diffPctFromCost,
+          isHeld: info.isHeld,
+        });
+      } else if (info?.isMarketDrag) {
+        marketDrag++;
+      }
     }
-    return { flagged, marketDrag };
+    return { flagged, marketDrag, flaggedStocks };
   }, [
     state.stockDefinitions,
     state.stocks,
@@ -294,8 +315,9 @@ export function PlayScreen({
     stopLossPct,
     marketDropThresholdPct,
   ]);
-  const stopLossFlaggedCount = stopLossCounts.flagged;
-  const marketDragCount = stopLossCounts.marketDrag;
+  const stopLossFlaggedCount = stopLossOverview.flagged;
+  const marketDragCount = stopLossOverview.marketDrag;
+  const flaggedChartStocks = stopLossOverview.flaggedStocks;
 
   useEffect(() => {
     setIsEditingAvgCost(false);
@@ -900,12 +922,52 @@ export function PlayScreen({
                       </span>
                     </span>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => setShowSentimentChart((prev) => !prev)}
+                    aria-expanded={showSentimentChart}
+                    className="inline-flex items-center gap-1 ml-1 px-2 py-0.5 rounded-md border border-[#D4CEC0] bg-white hover:bg-[#FAF8F4] text-[11px] font-bold text-[#1C1F22] transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Activity className="w-3 h-3 text-[#185B43]" />
+                    地合いグラフ
+                    {showSentimentChart ? (
+                      <ChevronUp className="w-3 h-3 text-[#5A6068]" />
+                    ) : (
+                      <ChevronDown className="w-3 h-3 text-[#5A6068]" />
+                    )}
+                  </button>
                 </div>
               ) : (
-                <p className="text-xs font-medium text-[#5A6068]">
-                  擬似相場進行中（1秒＝1秒）
-                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs font-medium text-[#5A6068]">
+                    擬似相場進行中（1秒＝1秒）
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setShowSentimentChart((prev) => !prev)}
+                    aria-expanded={showSentimentChart}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[#D4CEC0] bg-white hover:bg-[#FAF8F4] text-[11px] font-bold text-[#1C1F22] transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Activity className="w-3 h-3 text-[#185B43]" />
+                    地合いグラフ
+                    {showSentimentChart ? (
+                      <ChevronUp className="w-3 h-3 text-[#5A6068]" />
+                    ) : (
+                      <ChevronDown className="w-3 h-3 text-[#5A6068]" />
+                    )}
+                  </button>
+                </div>
               )
+            )}
+
+            {isRealtime && showSentimentChart && (
+              <MarketSentimentChart
+                benchmarks={state.marketBenchmarks}
+                flaggedStocks={flaggedChartStocks}
+                marketDropThresholdPct={marketDropThresholdPct}
+                onChangeMarketDropThresholdPct={onChangeMarketDropThresholdPct}
+                priceFeedMode={state.priceFeedMode}
+              />
             )}
 
             {isRealtime && livePricesError && (
