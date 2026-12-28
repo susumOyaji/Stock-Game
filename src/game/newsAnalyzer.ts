@@ -158,6 +158,48 @@ const STOCK_ALIAS_MAP: Record<string, string[]> = {
   gold: ['純金', '金価格', '金先物', 'ゴールド'],
 };
 
+const TICKER_ALIAS_MAP: Record<string, string[]> = {
+  MSFT: ['マイクロソフト', 'Microsoft'],
+  TSLA: ['テスラ', 'Tesla'],
+  AMZN: ['アマゾン', 'Amazon'],
+  GOOGL: ['アルファベット', 'グーグル', 'Google', 'Alphabet'],
+  GOOG: ['アルファベット', 'グーグル', 'Google', 'Alphabet'],
+  META: ['メタ・プラットフォームズ', 'メタプラットフォームズ', 'Meta', 'Facebook'],
+  NVDA: ['エヌビディア', 'NVIDIA'],
+  AAPL: ['アップル', 'Apple', 'iPhone'],
+  NFLX: ['ネットフリックス', 'Netflix'],
+  AVGO: ['ブロードコム', 'Broadcom'],
+  AMD: ['エーエムディー', 'AMD'],
+  INTC: ['インテル', 'Intel'],
+  PLTR: ['パランティア', 'Palantir'],
+  KO: ['コカ・コーラ', 'コカコーラ', 'Coca-Cola'],
+  JPM: ['JPモルガン', 'JPMorgan'],
+  LLY: ['イーライリリー', 'Eli Lilly'],
+  VOO: ['S&P500', 'S&P 500', 'VOO'],
+  QQQ: ['NASDAQ', 'ナスダック', 'QQQ'],
+  VTI: ['VTI', '全米株式'],
+  VT: ['VT', '全世界株式'],
+  ACWI: ['オルカン', '全世界株式', 'ACWI'],
+  '8306': ['三菱UFJ', 'MUFG'],
+  '8316': ['三井住友FG', '三井住友', 'SMBC'],
+  '8411': ['みずほFG', 'みずほフィナンシャル', 'みずほ'],
+  '9984': ['ソフトバンクグループ', 'ソフトバンクG', 'SBG'],
+  '9432': ['NTT', '日本電信電話'],
+  '8035': ['東京エレクトロン', '東エレク'],
+  '3382': ['セブン&アイ', 'セブン＆アイ'],
+  '6857': ['アドバンテスト'],
+  '6146': ['ディスコ'],
+  '7011': ['三菱重工', '三菱重工業'],
+  '7203': ['トヨタ自動車', 'トヨタ'],
+  '6758': ['ソニーグループ', 'ソニー'],
+  '7974': ['任天堂'],
+  '4502': ['武田薬品工業', '武田薬品'],
+  '8058': ['三菱商事'],
+  '2802': ['味の素'],
+  '9020': ['JR東日本', '東日本旅客鉄道'],
+  '1540': ['純金', '金価格', 'ゴールド'],
+};
+
 const CORPORATE_SUFFIX_RE =
   /(?:,?\s*\b(?:co\.?,?\s*ltd\.?|corp\.?|corporation|inc\.?|incorporated|holdings|holding|group|ltd\.?|llc|plc|gmbh|k\.?k\.?|kabushiki\s*kaisha)\b\.?|[（(]株[）)]|株式会社|ホールディングス株式会社)/gi;
 
@@ -197,18 +239,30 @@ export function getStockMatchTerms(stock: StockMatchTarget): string[] {
     aliases.forEach(add);
   }
 
+  const jpCode = extractJapaneseTseCode(stock.ticker);
+  const trimmedTicker = stock.ticker.trim().toUpperCase();
+  const tickerKey = jpCode || trimmedTicker;
+  const tickerAliases = TICKER_ALIAS_MAP[tickerKey];
+  if (tickerAliases) {
+    tickerAliases.forEach(add);
+  }
+
   const baseName = cleanCompanyNameForSearch(stock.name);
   add(stock.name);
   add(baseName);
 
-  const jpCode = extractJapaneseTseCode(stock.ticker);
+  // Also strip common Japanese corporate suffixes like ・ホールディングス / フィナンシャル・グループ
+  const shortenedJp = baseName
+    .replace(/[・\s]*(?:ホールディングス|フィナンシャル・?グループ|グループ|コーポレーション|ジャパン)$/g, '')
+    .trim();
+  if (shortenedJp.length >= 2) {
+    add(shortenedJp);
+  }
+
   if (jpCode) {
     add(jpCode);
-  } else {
-    const trimmedTicker = stock.ticker.trim().toUpperCase();
-    if (/^[A-Z]{2,6}$/.test(trimmedTicker)) {
-      add(trimmedTicker);
-    }
+  } else if (/^[A-Z]{2,6}$/.test(trimmedTicker)) {
+    add(trimmedTicker);
   }
 
   return Array.from(terms);
@@ -221,11 +275,19 @@ export function buildStockSearchQuery(stock: StockMatchTarget): string {
   const baseName = cleanCompanyNameForSearch(stock.name);
   const jpCode = extractJapaneseTseCode(stock.ticker);
   const trimmedTicker = stock.ticker.trim().toUpperCase();
+  const tickerKey = jpCode || trimmedTicker;
+  const tickerAliases = TICKER_ALIAS_MAP[tickerKey];
 
   const clauses: string[] = [];
   const pushUnique = (clause: string) => {
     if (clause && !clauses.includes(clause)) clauses.push(clause);
   };
+
+  if (tickerAliases && tickerAliases.length > 0) {
+    for (const alias of tickerAliases.slice(0, 2)) {
+      pushUnique(alias);
+    }
+  }
 
   if (jpCode) {
     if (baseName) {
@@ -248,6 +310,76 @@ export function buildStockSearchQuery(stock: StockMatchTarget): string {
   }
 
   return `"${baseName}" 株`;
+}
+
+/**
+ * Returns simple, non-OR Japanese queries suitable for Bing News RSS
+ * (Bing returns 0 items for many Japanese queries that contain `OR` operators).
+ */
+export function buildStockFallbackQueries(stock: StockMatchTarget): string[] {
+  const queries: string[] = [];
+  const pushUnique = (q: string) => {
+    const cleaned = q.trim();
+    if (cleaned && !queries.includes(cleaned)) queries.push(cleaned);
+  };
+
+  const aliases = STOCK_ALIAS_MAP[stock.id];
+  const jpCode = extractJapaneseTseCode(stock.ticker);
+  const trimmedTicker = stock.ticker.trim().toUpperCase();
+  const tickerAliases = TICKER_ALIAS_MAP[jpCode || trimmedTicker];
+  const baseName = cleanCompanyNameForSearch(stock.name);
+
+  if (stock.id === 'gold') {
+    pushUnique('金価格');
+    pushUnique('ゴールド 相場');
+    return queries;
+  }
+  if (stock.id === 'sp500') {
+    pushUnique('S&P500');
+    return queries;
+  }
+  if (stock.id === 'orukan') {
+    pushUnique('オルカン');
+    pushUnique('全世界株式');
+    return queries;
+  }
+  if (stock.id === 'smfg') {
+    pushUnique('三井住友フィナンシャル');
+    pushUnique('三井住友FG');
+    return queries;
+  }
+
+  if (aliases && aliases.length > 0) {
+    // Prefer Japanese alias first when present
+    const jaAlias = aliases.find((a) => /[^\x00-\x7F]/.test(a)) ?? aliases[0];
+    pushUnique(`${jaAlias} 株`);
+    pushUnique(jaAlias);
+    return queries;
+  }
+
+  if (tickerAliases && tickerAliases.length > 0) {
+    const jaAlias = tickerAliases.find((a) => /[^\x00-\x7F]/.test(a)) ?? tickerAliases[0];
+    pushUnique(`${jaAlias} 株`);
+    pushUnique(jaAlias);
+  }
+
+  if (baseName) {
+    const shortened = baseName
+      .replace(/[・\s]*(?:ホールディングス|フィナンシャル・?グループ|グループ)$/g, '')
+      .trim();
+    pushUnique(`${shortened || baseName} 株`);
+    if (shortened && shortened !== baseName) {
+      pushUnique(baseName);
+    } else {
+      pushUnique(baseName);
+    }
+  }
+
+  if (jpCode) {
+    pushUnique(`${jpCode} 株`);
+  }
+
+  return queries.slice(0, 3);
 }
 
 export function matchStocksInText(

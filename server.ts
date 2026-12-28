@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import {
   analyzeHeadlineToEvent,
+  buildStockFallbackQueries,
   buildStockSearchQuery,
   getStockMatchTerms,
   type StockMatchTarget,
@@ -32,6 +33,8 @@ const isProd = process.env.NODE_ENV === 'production';
 // Simple 5-minute in-memory cache so we stay polite to public RSS feeds
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const stockNewsCache = new Map<string, { timestamp: number; items: StockNewsItem[] }>();
+let googleNewsCooldownUntil = 0;
+const GOOGLE_NEWS_COOLDOWN_MS = 60 * 1000;
 
 interface StockLookupResult {
   symbol: string;
@@ -69,7 +72,7 @@ const YAHOO_HEADERS = {
 };
 
 function normalizeLookupSymbol(raw: string): { symbol: string; displayTicker: string } | null {
-  const cleaned = raw.trim().toUpperCase().replace(/\s+/g, '');
+  const cleaned = raw.normalize('NFKC').trim().toUpperCase().replace(/\s+/g, '');
   if (!cleaned || cleaned.length > 20) return null;
   if (!/^[A-Z0-9.\-^=]+$/.test(cleaned)) return null;
 
@@ -496,6 +499,25 @@ function extractTag(block: string, tag: string): string {
   return match && match[1] ? decodeXmlEntities(match[1]) : '';
 }
 
+function unwrapBingNewsUrl(rawLink: string): string | undefined {
+  const sanitized = sanitizeHttpUrl(rawLink);
+  if (!sanitized) return undefined;
+  try {
+    const parsed = new URL(sanitized);
+    if (
+      parsed.hostname.endsWith('bing.com') &&
+      parsed.pathname.includes('/news/apiclick.aspx')
+    ) {
+      const target = parsed.searchParams.get('url');
+      const unwrapped = sanitizeHttpUrl(target);
+      if (unwrapped) return unwrapped;
+    }
+  } catch {
+    // fall back to original sanitized URL
+  }
+  return sanitized;
+}
+
 function parseRssXml(xml: string, defaultSourceName: string): RawRssItem[] {
   const items: RawRssItem[] = [];
   const itemMatches = xml.match(/<item\b[\s\S]*?<\/item>/gi) ?? [];
@@ -505,7 +527,7 @@ function parseRssXml(xml: string, defaultSourceName: string): RawRssItem[] {
     const rawLink = extractTag(rawItem, 'link');
     const description = extractTag(rawItem, 'description');
     const pubDate = extractTag(rawItem, 'pubDate');
-    const feedSource = extractTag(rawItem, 'source');
+    const feedSource = extractTag(rawItem, 'News:Source') || extractTag(rawItem, 'source');
 
     // Clean Google News trailing " - メディア名" from title when source exists
     const cleanTitle =
@@ -521,7 +543,7 @@ function parseRssXml(xml: string, defaultSourceName: string): RawRssItem[] {
 
     items.push({
       title: cleanTitle,
-      link: sanitizeHttpUrl(rawLink),
+      link: unwrapBingNewsUrl(rawLink),
       description: isRedundantDesc ? undefined : description,
       pubDate,
       sourceName: feedSource || defaultSourceName,
@@ -537,7 +559,11 @@ function formatDateLabel(pubDate?: string): string {
   return `${d.getMonth() + 1}月${d.getDate()}日`;
 }
 
-async function fetchRssFeed(url: string, sourceName: string, timeoutMs = 6000): Promise<RawRssItem[]> {
+async function fetchRssFeedWithStatus(
+  url: string,
+  sourceName: string,
+  timeoutMs = 6000
+): Promise<{ items: RawRssItem[]; status: number }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -548,14 +574,36 @@ async function fetchRssFeed(url: string, sourceName: string, timeoutMs = 6000): 
         Accept: 'application/rss+xml, application/xml, text/xml, */*',
       },
     });
-    if (!res.ok) return [];
+    if (!res.ok) return { items: [], status: res.status };
     const xml = await res.text();
-    return parseRssXml(xml, sourceName);
+    return { items: parseRssXml(xml, sourceName), status: res.status };
   } catch {
-    return [];
+    return { items: [], status: 0 };
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchRssFeed(url: string, sourceName: string, timeoutMs = 6000): Promise<RawRssItem[]> {
+  const { items } = await fetchRssFeedWithStatus(url, sourceName, timeoutMs);
+  return items;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await worker(items[idx]);
+    }
+  });
+  await Promise.all(runners);
+  return results;
 }
 
 async function startServer() {
@@ -693,6 +741,36 @@ async function startServer() {
     });
   });
 
+  const resolvedJpSymbolCache = new Map<string, string | null>();
+  async function searchYahooJpSymbol(query: string): Promise<string | null> {
+    const key = query.normalize('NFKC').trim().toLowerCase();
+    if (!key || key.length < 2) return null;
+    if (resolvedJpSymbolCache.has(key)) {
+      return resolvedJpSymbolCache.get(key) ?? null;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const res = await fetch(
+        `https://finance.yahoo.co.jp/search/?query=${encodeURIComponent(query.trim())}`,
+        {
+          signal: controller.signal,
+          headers: { ...YAHOO_HEADERS, Accept: 'text/html' },
+        }
+      );
+      if (!res.ok) return null;
+      const html = await res.text();
+      const match = html.match(/quote\/([0-9]{4}|[0-9]{3}[A-Z])\.T/);
+      const found = match?.[1] ? `${match[1].toUpperCase()}.T` : null;
+      resolvedJpSymbolCache.set(key, found);
+      return found;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   app.post('/api/stock-daily-history', async (req, res) => {
     const forceRefresh = Boolean(req.body?.forceRefresh);
     const rawStocks: unknown = req.body?.stocks;
@@ -703,9 +781,10 @@ async function startServer() {
             const rec = (item ?? {}) as Record<string, unknown>;
             const id = String(rec.id ?? '').trim().slice(0, 40);
             const ticker = String(rec.ticker ?? '').trim().slice(0, 20);
-            return id && ticker ? { id, ticker } : null;
+            const name = String(rec.name ?? '').trim().slice(0, 60);
+            return id && (ticker || name) ? { id, ticker, name } : null;
           })
-          .filter((x): x is { id: string; ticker: string } => x !== null)
+          .filter((x): x is { id: string; ticker: string; name: string } => x !== null)
       : [];
 
     if (targets.length === 0) {
@@ -717,6 +796,23 @@ async function startServer() {
       if (id === 'orukan') return 'ACWI';
       const normalized = normalizeLookupSymbol(ticker);
       return normalized ? normalized.symbol : null;
+    };
+
+    type ChartApiResponse = {
+      chart?: {
+        result?: Array<{
+          meta?: {
+            currency?: string;
+            regularMarketPrice?: number;
+            regularMarketTime?: number;
+            exchangeTimezoneName?: string;
+          };
+          timestamp?: number[];
+          indicators?: {
+            quote?: Array<{ close?: Array<number | null> }>;
+          };
+        }>;
+      };
     };
 
     const needsFx = targets.some((t) => {
@@ -732,38 +828,66 @@ async function startServer() {
 
     await Promise.all(
       targets.map(async (target) => {
-        const symbol = resolveChartSymbol(target.id, target.ticker);
-        if (!symbol) return;
+        let symbol = resolveChartSymbol(target.id, target.ticker);
 
-        const cached = stockDailyCache.get(symbol);
+        let cached = symbol ? stockDailyCache.get(symbol) : undefined;
         if (!forceRefresh && cached && Date.now() - cached.timestamp < STOCK_DAILY_CACHE_TTL_MS) {
           histories[target.id] = cached.data;
           return;
         }
 
-        const data = await fetchJsonWithTimeout<{
-          chart?: {
-            result?: Array<{
-              meta?: {
-                currency?: string;
-                regularMarketPrice?: number;
-                regularMarketTime?: number;
-                exchangeTimezoneName?: string;
-              };
-              timestamp?: number[];
-              indicators?: {
-                quote?: Array<{ close?: Array<number | null> }>;
-              };
-            }>;
-          };
-        }>(
-          `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=2mo&interval=1d`,
-          5000
-        );
+        let data = symbol
+          ? await fetchJsonWithTimeout<ChartApiResponse>(
+              `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=2mo&interval=1d`,
+              5000
+            )
+          : null;
 
-        const result = data?.chart?.result?.[0];
-        const meta = result?.meta;
-        if (!result || !meta) {
+        const hasUsableChartData = (resObj: NonNullable<ChartApiResponse['chart']>['result'] extends Array<infer T> | undefined ? T | undefined : never): boolean => {
+          if (!resObj?.meta) return false;
+          const regPrice = resObj.meta.regularMarketPrice;
+          if (typeof regPrice === 'number' && Number.isFinite(regPrice) && regPrice > 0) {
+            return true;
+          }
+          const closes = resObj.indicators?.quote?.[0]?.close;
+          return Array.isArray(closes) && closes.some((c) => typeof c === 'number' && Number.isFinite(c) && c > 0);
+        };
+
+        let result = data?.chart?.result?.[0];
+        let meta = result?.meta;
+
+        // Fallback: resolve Japanese TSE code by stock name/ticker (e.g. "KOA" -> "6999.T")
+        if (!hasUsableChartData(result)) {
+          const searchQuery =
+            target.name && target.name !== target.ticker
+              ? target.name
+              : target.ticker && target.ticker !== 'MYSTK'
+                ? target.ticker
+                : '';
+          if (searchQuery) {
+            const jpSym =
+              (await searchYahooJpSymbol(searchQuery)) ??
+              (target.ticker && target.ticker !== searchQuery && target.ticker !== 'MYSTK'
+                ? await searchYahooJpSymbol(target.ticker)
+                : null);
+            if (jpSym && jpSym !== symbol) {
+              symbol = jpSym;
+              cached = stockDailyCache.get(symbol);
+              if (!forceRefresh && cached && Date.now() - cached.timestamp < STOCK_DAILY_CACHE_TTL_MS) {
+                histories[target.id] = cached.data;
+                return;
+              }
+              data = await fetchJsonWithTimeout<ChartApiResponse>(
+                `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=2mo&interval=1d`,
+                5000
+              );
+              result = data?.chart?.result?.[0];
+              meta = result?.meta;
+            }
+          }
+        }
+
+        if (!symbol || !result || !meta || !hasUsableChartData(result)) {
           if (cached) histories[target.id] = cached.data;
           return;
         }
@@ -2181,17 +2305,41 @@ async function startServer() {
       const countRelevant = (list: RawRssItem[]): number =>
         list.filter((r) => !isStaticQuoteTitle(r.title) && matchesStockRelevance(r)).length;
 
-      const recentUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(`(${query}) when:7d`)}&hl=ja&gl=JP&ceid=JP:ja`;
-      let rawItems = await fetchRssFeed(recentUrl, 'Googleニュース', 5500);
-      if (countRelevant(rawItems) < 2) {
-        const monthUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(`(${query}) when:30d`)}&hl=ja&gl=JP&ceid=JP:ja`;
-        const monthItems = await fetchRssFeed(monthUrl, 'Googleニュース', 5500);
-        rawItems = [...rawItems, ...monthItems];
+      let rawItems: RawRssItem[] = [];
+
+      const fetchGoogle = async (q: string): Promise<RawRssItem[]> => {
+        if (Date.now() < googleNewsCooldownUntil) return [];
+        const url = `https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=ja&gl=JP&ceid=JP:ja`;
+        const { items, status } = await fetchRssFeedWithStatus(url, 'Googleニュース', 5000);
+        if (status === 429 || status === 503) {
+          googleNewsCooldownUntil = Date.now() + GOOGLE_NEWS_COOLDOWN_MS;
+        }
+        return items;
+      };
+
+      if (Date.now() >= googleNewsCooldownUntil) {
+        rawItems = await fetchGoogle(`(${query}) when:7d`);
+        if (countRelevant(rawItems) < 2 && Date.now() >= googleNewsCooldownUntil) {
+          const monthItems = await fetchGoogle(`(${query}) when:30d`);
+          rawItems = [...rawItems, ...monthItems];
+        }
+        if (countRelevant(rawItems) < 2 && Date.now() >= googleNewsCooldownUntil) {
+          const fallbackItems = await fetchGoogle(query);
+          rawItems = [...rawItems, ...fallbackItems];
+        }
       }
+
+      // Fall back to Bing News RSS (non-OR Japanese queries) whenever Google is rate-limited or sparse
       if (countRelevant(rawItems) < 2) {
-        const fallbackUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=ja&gl=JP&ceid=JP:ja`;
-        const fallbackItems = await fetchRssFeed(fallbackUrl, 'Googleニュース', 5500);
-        rawItems = [...rawItems, ...fallbackItems];
+        const bingQueries = buildStockFallbackQueries(stock);
+        for (const bq of bingQueries) {
+          const bingUrl = `https://www.bing.com/news/search?q=${encodeURIComponent(bq)}&format=rss&mkt=ja-JP&setlang=ja-jp`;
+          const bingItems = await fetchRssFeed(bingUrl, 'Bingニュース', 5500);
+          if (bingItems.length > 0) {
+            rawItems = [...rawItems, ...bingItems];
+            if (countRelevant(rawItems) >= 3) break;
+          }
+        }
       }
 
       // Sort strictly newest-first before filtering and capping
@@ -2243,7 +2391,7 @@ async function startServer() {
       return { stockId: stock.id, items, topPubTs };
     };
 
-    const stockResults = await Promise.all(stockTargets.map((s) => fetchForStock(s)));
+    const stockResults = await mapWithConcurrency(stockTargets, 3, (s) => fetchForStock(s));
 
     const stockNews: Record<string, StockNewsItem[]> = {};
     let totalStockArticles = 0;

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { MARKET_DROP_THRESHOLD_OPTIONS } from '../game/data';
 import { MarketBenchmarkQuote, MarketBenchmarks } from '../game/types';
@@ -12,6 +12,8 @@ export interface FlaggedChartStock {
   triggerPrice: number;
   diffPctFromCost: number;
   isHeld: boolean;
+  isFlagged?: boolean;
+  accentColor?: string;
 }
 
 interface DailyHistoryPoint {
@@ -28,6 +30,7 @@ interface StockDailyHistoryPayload {
 interface MarketSentimentChartProps {
   benchmarks?: MarketBenchmarks | null;
   flaggedStocks: FlaggedChartStock[];
+  selectedStock?: FlaggedChartStock | null;
   marketDropThresholdPct: number;
   onChangeMarketDropThresholdPct?: (pct: number) => void;
   priceFeedMode: 'yahoo' | 'sim';
@@ -141,6 +144,7 @@ function formatYenShort(val: number): string {
 export function MarketSentimentChart({
   benchmarks,
   flaggedStocks,
+  selectedStock,
   marketDropThresholdPct,
   onChangeMarketDropThresholdPct,
   priceFeedMode,
@@ -149,81 +153,138 @@ export function MarketSentimentChart({
   const [activeAxisStockId, setActiveAxisStockId] = useState<string>('');
   const [stockHistories, setStockHistories] = useState<Record<string, StockDailyHistoryPayload>>({});
   const [historyLoading, setHistoryLoading] = useState(false);
+  const inFlightKeysRef = useRef<Set<string>>(new Set());
+  const attemptedKeysRef = useRef<Set<string>>(new Set());
+  const displayStocksRef = useRef<Array<FlaggedChartStock & { isSelectedCard: boolean; isFlaggedStop: boolean }>>([]);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const nikkei = benchmarks?.nikkei;
   const { points, isLegacyIntraday } = useMemo(() => buildDailyHistory(nikkei), [nikkei]);
 
-  const flaggedKey = useMemo(
-    () => flaggedStocks.map((s) => `${s.id}:${s.ticker}`).join('|'),
-    [flaggedStocks]
+  // Show only the clicked/selected stock (no permanent pinning of other flagged stocks)
+  const displayStocks = useMemo<Array<FlaggedChartStock & { isSelectedCard: boolean; isFlaggedStop: boolean }>>(() => {
+    if (!selectedStock) return [];
+    const flaggedMatch = flaggedStocks.find((s) => s.id === selectedStock.id);
+    return [
+      {
+        ...selectedStock,
+        isSelectedCard: true,
+        isFlaggedStop: Boolean(selectedStock.isFlagged ?? flaggedMatch),
+      },
+    ];
+  }, [selectedStock, flaggedStocks]);
+  displayStocksRef.current = displayStocks;
+
+  const displayKey = useMemo(
+    () => displayStocks.map((s) => `${s.id}:${s.ticker}`).join('|'),
+    [displayStocks]
   );
 
-  // Keep right-axis stock selection valid when flagged list changes
+  // Focus right Y-axis on the newly clicked stock card
   useEffect(() => {
-    if (flaggedStocks.length === 0) {
+    if (selectedStock?.id) {
+      setActiveAxisStockId(selectedStock.id);
+    }
+  }, [selectedStock?.id]);
+
+  // Keep right-axis stock selection valid when displayed stock list changes
+  useEffect(() => {
+    if (displayStocks.length === 0) {
       if (activeAxisStockId !== '') setActiveAxisStockId('');
       return;
     }
-    if (!flaggedStocks.some((s) => s.id === activeAxisStockId)) {
-      setActiveAxisStockId(flaggedStocks[0].id);
+    if (!displayStocks.some((s) => s.id === activeAxisStockId)) {
+      setActiveAxisStockId(displayStocks[0].id);
     }
-  }, [flaggedStocks, activeAxisStockId]);
+  }, [displayStocks, activeAxisStockId]);
 
-  // Fetch 2-month daily closing prices for newly flagged stop-loss stocks
+  // Fetch 2-month daily closing prices for newly displayed stocks (selected + flagged)
   useEffect(() => {
-    if (priceFeedMode === 'sim' || flaggedStocks.length === 0) return;
-    const missing = flaggedStocks.filter((s) => !stockHistories[s.id]);
+    if (priceFeedMode === 'sim') return;
+    const currentList = displayStocksRef.current;
+    if (currentList.length === 0) return;
+    const missing = currentList.filter((s) => {
+      const cacheKey = `${s.id}:${s.ticker}`;
+      return (
+        !stockHistories[cacheKey] &&
+        !inFlightKeysRef.current.has(cacheKey) &&
+        !attemptedKeysRef.current.has(cacheKey)
+      );
+    });
     if (missing.length === 0) return;
 
-    let cancelled = false;
+    const reqKeys = missing.map((s) => `${s.id}:${s.ticker}`);
+    reqKeys.forEach((k) => {
+      inFlightKeysRef.current.add(k);
+      attemptedKeysRef.current.add(k);
+    });
+    const keyById = new Map(missing.map((s) => [s.id, `${s.id}:${s.ticker}`]));
+
     setHistoryLoading(true);
     fetch('/api/stock-daily-history', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        stocks: missing.map((s) => ({ id: s.id, ticker: s.ticker })),
+        stocks: missing.map((s) => ({ id: s.id, ticker: s.ticker, name: s.name })),
       }),
     })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { histories?: Record<string, StockDailyHistoryPayload> } | null) => {
-        if (cancelled || !data?.histories) return;
-        setStockHistories((prev) => ({ ...prev, ...data.histories }));
+        if (!mountedRef.current || !data?.histories) return;
+        setStockHistories((prev) => {
+          const next = { ...prev };
+          for (const [id, payload] of Object.entries(data.histories!)) {
+            const cacheKey = keyById.get(id);
+            if (cacheKey) next[cacheKey] = payload;
+          }
+          return next;
+        });
       })
       .catch(() => {
-        // Non-fatal: latest dot still plots even if daily history fetch fails
+        // Allow retry on next selection change after transient network error
+        reqKeys.forEach((k) => attemptedKeysRef.current.delete(k));
       })
       .finally(() => {
-        if (!cancelled) setHistoryLoading(false);
+        reqKeys.forEach((k) => inFlightKeysRef.current.delete(k));
+        if (mountedRef.current && inFlightKeysRef.current.size === 0) {
+          setHistoryLoading(false);
+        }
       });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [flaggedKey, priceFeedMode]);
+  }, [displayKey, priceFeedMode]);
 
   const dateLabels = useMemo(() => points.map((p) => p.timeLabel), [points]);
 
   const overlaySeries = useMemo(
     () =>
-      flaggedStocks.map((stock, idx) => {
-        const color = LINE_PALETTE[idx % LINE_PALETTE.length];
+      displayStocks.map((stock, idx) => {
+        const color = stock.isSelectedCard
+          ? stock.accentColor || '#254E70'
+          : LINE_PALETTE[(idx + 1) % LINE_PALETTE.length];
         const alignedPrices = alignStockSeriesToDates(
           dateLabels,
-          stockHistories[stock.id]?.points,
+          stockHistories[`${stock.id}:${stock.ticker}`]?.points,
           stock.currentPrice
         );
         const validPrices = alignedPrices.filter(
           (v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
         );
-        const refVals =
-          flaggedStocks.length === 1
-            ? [...validPrices, stock.avgCost, stock.triggerPrice].filter(
-                (v) => Number.isFinite(v) && v > 0
-              )
-            : validPrices;
+        const includeRefLines = stock.id === activeAxisStockId || displayStocks.length === 1;
+        const refVals = includeRefLines
+          ? [
+              ...validPrices,
+              ...(stock.avgCost > 0 ? [stock.avgCost] : []),
+              ...(stock.triggerPrice > 0 ? [stock.triggerPrice] : []),
+            ].filter((v) => Number.isFinite(v) && v > 0)
+          : validPrices;
         const rawMin = refVals.length > 0 ? Math.min(...refVals) : stock.currentPrice * 0.9;
         const rawMax = refVals.length > 0 ? Math.max(...refVals) : stock.currentPrice * 1.1;
-        const margin = Math.max(20, (rawMax - rawMin) * 0.14);
+        const margin = Math.max(5, (rawMax - rawMin) * 0.14);
         return {
           stock,
           color,
@@ -232,7 +293,7 @@ export function MarketSentimentChart({
           maxPrice: rawMax + margin,
         };
       }),
-    [flaggedStocks, dateLabels, stockHistories]
+    [displayStocks, dateLabels, stockHistories, activeAxisStockId]
   );
 
   const axisOverlay =
@@ -319,7 +380,9 @@ export function MarketSentimentChart({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
           <span className="font-bold text-[#1C1F22]">
-            地合いグラフ（日経平均・日単位）＋ 損切り対象銘柄の株価
+            {axisOverlay
+              ? `地合いグラフ（日経平均・日単位）＋ ${axisOverlay.stock.name} 株価`
+              : '地合いグラフ（日経平均・日単位）＋ 株価推移'}
           </span>
           <span className="inline-flex items-center gap-2 text-[10px] text-[#5A6068]">
             <span className="inline-flex items-center gap-1">
@@ -364,7 +427,7 @@ export function MarketSentimentChart({
       {!nikkei ? (
         <div className="rounded-lg border border-[#E7E2D7] bg-[#FAF8F4] p-4 text-xs text-[#6B717A]">
           {priceFeedMode === 'sim'
-            ? '擬似相場モード中は外部指数を取得しません。実勢モードに切り替えると日経平均の日足推移と損切り対象銘柄の折れ線を表示します。'
+            ? '擬似相場モード中は外部指数を取得しません。実勢モードに切り替えると日経平均の日足推移と選択銘柄の折れ線を表示します。'
             : '日経平均データをまだ取得していません。「今すぐ更新」で直近30営業日の日足推移を読み込みます。'}
         </div>
       ) : (
@@ -409,41 +472,45 @@ export function MarketSentimentChart({
               )}
             </div>
 
-            {/* Flagged stock legend chips (click to switch right Y-axis when multiple) */}
+            {/* Selected stock legend chip */}
             <div className="flex flex-wrap items-center gap-1.5">
               {overlaySeries.map((ov) => {
-                const isSelectedAxis = axisOverlay?.stock.id === ov.stock.id;
                 const hoverPrice =
                   hoverIdx !== null ? ov.alignedPrices[hoverIdx] : ov.stock.currentPrice;
                 const displayPrice =
                   typeof hoverPrice === 'number' && Number.isFinite(hoverPrice)
                     ? hoverPrice
                     : ov.stock.currentPrice;
+                const hasAvgCost = ov.stock.avgCost > 0;
+                const pctColor = ov.stock.isFlaggedStop
+                  ? 'text-[#B84432]'
+                  : ov.stock.diffPctFromCost >= 0
+                    ? 'text-[#185B43]'
+                    : 'text-[#B84432]';
                 return (
-                  <button
+                  <div
                     key={ov.stock.id}
-                    type="button"
-                    onClick={() => setActiveAxisStockId(ov.stock.id)}
-                    title="クリックすると右軸の株価目盛りをこの銘柄に切り替えます"
-                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] transition-colors whitespace-nowrap ${
-                      isSelectedAxis
-                        ? 'bg-white border-[#1C1F22]/40 font-bold text-[#1C1F22]'
-                        : 'bg-white/60 border-[#D4CEC0] text-[#4E545C] hover:bg-white'
-                    }`}
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border bg-white border-[#1C1F22]/40 font-bold text-[#1C1F22] text-[11px] whitespace-nowrap"
                   >
                     <span
                       className="inline-block w-3 h-0.5 rounded-full shrink-0"
                       style={{ backgroundColor: ov.color }}
                       aria-hidden="true"
                     />
+                    {ov.stock.isFlaggedStop && (
+                      <span className="text-[9.5px] font-bold text-[#B84432]">損切</span>
+                    )}
                     <span>{ov.stock.name}</span>
                     <span className="font-mono tabular-nums" style={{ color: ov.color }}>
                       {formatYenShort(displayPrice)}
                     </span>
-                    <span className="text-[10px] font-mono text-[#B84432]">
-                      ({(ov.stock.diffPctFromCost * 100).toFixed(1)}%)
-                    </span>
-                  </button>
+                    {hasAvgCost && (
+                      <span className={`text-[10px] font-mono ${pctColor}`}>
+                        ({ov.stock.diffPctFromCost >= 0 ? '+' : ''}
+                        {(ov.stock.diffPctFromCost * 100).toFixed(1)}%)
+                      </span>
+                    )}
+                  </div>
                 );
               })}
             </div>
@@ -453,7 +520,7 @@ export function MarketSentimentChart({
             viewBox={`0 0 ${width} ${height}`}
             className="w-full h-auto block cursor-crosshair select-none"
             role="img"
-            aria-label="日経平均の日単位騰落率と損切り対象銘柄の株価折れ線グラフ"
+            aria-label="日経平均の日単位騰落率と選択中の銘柄の株価折れ線グラフ"
             onMouseMove={handlePointerMove}
             onMouseLeave={() => setHoverIdx(null)}
           >
@@ -576,9 +643,8 @@ export function MarketSentimentChart({
               </g>
             )}
 
-            {/* Single-stock reference stop-loss & avgCost dashed lines on right axis */}
-            {overlaySeries.length === 1 &&
-              axisOverlay &&
+            {/* Active right-axis stock reference stop-loss & avgCost dashed lines */}
+            {axisOverlay &&
               (() => {
                 const spanP = Math.max(1, axisOverlay.maxPrice - axisOverlay.minPrice);
                 const toPriceY = (price: number) =>
@@ -639,86 +705,95 @@ export function MarketSentimentChart({
                 );
               })()}
 
-            {/* Overlaid stop-loss stock price polylines */}
-            {overlaySeries.map((ov) => {
-              const spanP = Math.max(1, ov.maxPrice - ov.minPrice);
-              const toPriceY = (price: number) =>
-                padTop + plotH - ((price - ov.minPrice) / spanP) * plotH;
+            {/* Overlaid stock price polylines (secondary flagged first, active axis stock on top) */}
+            {[...overlaySeries]
+              .sort((a, b) =>
+                a.stock.id === axisOverlay?.stock.id
+                  ? 1
+                  : b.stock.id === axisOverlay?.stock.id
+                    ? -1
+                    : 0
+              )
+              .map((ov) => {
+                const isAxis = ov.stock.id === axisOverlay?.stock.id;
+                const spanP = Math.max(1, ov.maxPrice - ov.minPrice);
+                const toPriceY = (price: number) =>
+                  padTop + plotH - ((price - ov.minPrice) / spanP) * plotH;
 
-              const segments: string[] = [];
-              let currentSeg: string[] = [];
-              ov.alignedPrices.forEach((price, i) => {
-                if (typeof price === 'number' && Number.isFinite(price) && price > 0) {
-                  currentSeg.push(`${barCenterX(i).toFixed(1)},${toPriceY(price).toFixed(1)}`);
-                } else if (currentSeg.length > 0) {
-                  segments.push(currentSeg.join(' '));
-                  currentSeg = [];
-                }
-              });
-              if (currentSeg.length > 0) segments.push(currentSeg.join(' '));
+                const segments: string[] = [];
+                let currentSeg: string[] = [];
+                ov.alignedPrices.forEach((price, i) => {
+                  if (typeof price === 'number' && Number.isFinite(price) && price > 0) {
+                    currentSeg.push(`${barCenterX(i).toFixed(1)},${toPriceY(price).toFixed(1)}`);
+                  } else if (currentSeg.length > 0) {
+                    segments.push(currentSeg.join(' '));
+                    currentSeg = [];
+                  }
+                });
+                if (currentSeg.length > 0) segments.push(currentSeg.join(' '));
 
-              const lastValidIdx = (() => {
-                for (let i = ov.alignedPrices.length - 1; i >= 0; i--) {
-                  const v = ov.alignedPrices[i];
-                  if (typeof v === 'number' && Number.isFinite(v) && v > 0) return i;
-                }
-                return -1;
-              })();
+                const lastValidIdx = (() => {
+                  for (let i = ov.alignedPrices.length - 1; i >= 0; i--) {
+                    const v = ov.alignedPrices[i];
+                    if (typeof v === 'number' && Number.isFinite(v) && v > 0) return i;
+                  }
+                  return -1;
+                })();
 
-              const hoverPrice = hoverIdx !== null ? ov.alignedPrices[hoverIdx] : null;
+                const hoverPrice = hoverIdx !== null ? ov.alignedPrices[hoverIdx] : null;
 
-              return (
-                <g key={ov.stock.id}>
-                  {/* Subtle white halo behind polyline so it reads clearly over bars */}
-                  {segments.map((pts, sIdx) => (
-                    <polyline
-                      key={`halo-${sIdx}`}
-                      fill="none"
-                      stroke="#FAF8F4"
-                      strokeWidth="4.4"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeOpacity="0.9"
-                      points={pts}
-                    />
-                  ))}
-                  {segments.map((pts, sIdx) => (
-                    <polyline
-                      key={`line-${sIdx}`}
-                      fill="none"
-                      stroke={ov.color}
-                      strokeWidth="2.3"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      points={pts}
-                    />
-                  ))}
-                  {lastValidIdx >= 0 && (
-                    <circle
-                      cx={barCenterX(lastValidIdx)}
-                      cy={toPriceY(ov.alignedPrices[lastValidIdx]!)}
-                      r="3.8"
-                      fill={ov.color}
-                      stroke="#FFFFFF"
-                      strokeWidth="1.5"
-                    />
-                  )}
-                  {hoverIdx !== null &&
-                    typeof hoverPrice === 'number' &&
-                    Number.isFinite(hoverPrice) &&
-                    hoverPrice > 0 && (
-                      <circle
-                        cx={barCenterX(hoverIdx)}
-                        cy={toPriceY(hoverPrice)}
-                        r="4.5"
-                        fill="#FFFFFF"
+                return (
+                  <g key={ov.stock.id} opacity={isAxis ? 1 : 0.72}>
+                    {/* Subtle white halo behind polyline so it reads clearly over bars */}
+                    {segments.map((pts, sIdx) => (
+                      <polyline
+                        key={`halo-${sIdx}`}
+                        fill="none"
+                        stroke="#FAF8F4"
+                        strokeWidth={isAxis ? '4.8' : '3.6'}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeOpacity="0.9"
+                        points={pts}
+                      />
+                    ))}
+                    {segments.map((pts, sIdx) => (
+                      <polyline
+                        key={`line-${sIdx}`}
+                        fill="none"
                         stroke={ov.color}
-                        strokeWidth="2.4"
+                        strokeWidth={isAxis ? '2.6' : '1.8'}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        points={pts}
+                      />
+                    ))}
+                    {lastValidIdx >= 0 && (
+                      <circle
+                        cx={barCenterX(lastValidIdx)}
+                        cy={toPriceY(ov.alignedPrices[lastValidIdx]!)}
+                        r={isAxis ? '4' : '3'}
+                        fill={ov.color}
+                        stroke="#FFFFFF"
+                        strokeWidth="1.5"
                       />
                     )}
-                </g>
-              );
-            })}
+                    {hoverIdx !== null &&
+                      typeof hoverPrice === 'number' &&
+                      Number.isFinite(hoverPrice) &&
+                      hoverPrice > 0 && (
+                        <circle
+                          cx={barCenterX(hoverIdx)}
+                          cy={toPriceY(hoverPrice)}
+                          r={isAxis ? '4.6' : '3.6'}
+                          fill="#FFFFFF"
+                          stroke={ov.color}
+                          strokeWidth={isAxis ? '2.4' : '2'}
+                        />
+                      )}
+                  </g>
+                );
+              })}
 
             {/* Axis corner labels */}
             <text x={padLeft} y={padTop - 6} className="fill-[#6B717A] text-[9.5px]">
@@ -757,8 +832,8 @@ export function MarketSentimentChart({
                 : points.length <= 1
                   ? '※ 「今すぐ更新」で直近30営業日の日足データを取得します。'
                   : overlaySeries.length === 0
-                    ? `直近 ${points.length} 営業日（日経平均の前日比騰落率） · 現在、損切り対象銘柄はありません`
-                    : `直近 ${points.length} 営業日 · 日経平均（棒）と損切り対象 ${overlaySeries.length}銘柄の株価（折れ線）`}
+                    ? `直近 ${points.length} 営業日（日経平均の前日比騰落率）`
+                    : `直近 ${points.length} 営業日 · 日経平均（棒）と ${overlaySeries[0].stock.name} の株価（折れ線）`}
             </span>
             {thresholdVal !== null && !isLegacyIntraday && points.length > 1 && (
               <span className="font-mono">

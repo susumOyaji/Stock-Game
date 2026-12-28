@@ -318,6 +318,26 @@ export function PlayScreen({
   const stopLossFlaggedCount = stopLossOverview.flagged;
   const marketDragCount = stopLossOverview.marketDrag;
   const flaggedChartStocks = stopLossOverview.flaggedStocks;
+  const selectedChartStock = useMemo<FlaggedChartStock | null>(() => {
+    if (!selectedDef || !selectedStock) return null;
+    const avgCost = selectedStock.avgCost > 0 ? selectedStock.avgCost : 0;
+    return {
+      id: selectedDef.id,
+      ticker: selectedDef.ticker,
+      name: selectedDef.name,
+      currentPrice: selectedStock.price,
+      avgCost,
+      triggerPrice: selectedStopLoss
+        ? selectedStopLoss.marketDragActive
+          ? selectedStopLoss.hardTriggerPrice
+          : selectedStopLoss.triggerPrice
+        : 0,
+      diffPctFromCost: avgCost > 0 ? (selectedStock.price - avgCost) / avgCost : 0,
+      isHeld: selectedStock.shares > 0,
+      isFlagged: Boolean(selectedStopLoss?.isTriggered),
+      accentColor: selectedDef.accentHex,
+    };
+  }, [selectedDef, selectedStock, selectedStopLoss]);
 
   useEffect(() => {
     setIsEditingAvgCost(false);
@@ -964,6 +984,7 @@ export function PlayScreen({
               <MarketSentimentChart
                 benchmarks={state.marketBenchmarks}
                 flaggedStocks={flaggedChartStocks}
+                selectedStock={selectedChartStock}
                 marketDropThresholdPct={marketDropThresholdPct}
                 onChangeMarketDropThresholdPct={onChangeMarketDropThresholdPct}
                 priceFeedMode={state.priceFeedMode}
