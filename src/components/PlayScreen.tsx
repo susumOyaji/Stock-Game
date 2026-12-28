@@ -45,7 +45,7 @@ import {
   PriceFetchIntervalSec,
 } from '../game/types';
 import { FlaggedChartStock, MarketSentimentChart } from './MarketSentimentChart';
-import { MiniSparkline, PriceChart } from './PriceChart';
+import { MiniSparkline } from './PriceChart';
 import { SectorEmblem } from './SectorEmblem';
 
 interface PlayScreenProps {
@@ -1399,37 +1399,6 @@ export function PlayScreen({
                 )}
               </div>
             </div>
-
-            <PriceChart
-              history={selectedStock.history}
-              avgCost={selectedStock.avgCost}
-              avgCostUsd={selectedAvgCostUsd}
-              stopLossPrice={
-                selectedStopLoss
-                  ? selectedStopLoss.marketDragActive
-                    ? selectedStopLoss.hardTriggerPrice
-                    : selectedStopLoss.triggerPrice
-                  : null
-              }
-              stopLossPct={
-                selectedStopLoss
-                  ? selectedStopLoss.marketDragActive
-                    ? selectedStopLoss.hardThresholdPct
-                    : selectedStopLoss.thresholdPct
-                  : undefined
-              }
-              stopLossUsd={
-                selectedStopLoss
-                  ? selectedStopLoss.marketDragActive
-                    ? selectedHardStopLossUsd
-                    : selectedStopLossUsd
-                  : null
-              }
-              basePrice={selectedDef.basePrice}
-              stockName={selectedDef.name}
-              isRealtime={isRealtime}
-              totalTicks={state.tickCount}
-            />
 
             {/* Explicit Break-Even Readout Box (Editable for both held & unheld, JP & US stocks) */}
             <div className="rounded-lg border border-[#E2DCD0] bg-[#FAF8F3] p-3.5 space-y-2 text-xs tabular-nums">
