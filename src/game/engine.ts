@@ -1221,7 +1221,7 @@ export function applyLivePrices(
     const newPrice = Math.max(1, Math.round(q.priceJpy));
     const deltaPct = s.price > 0 ? (newPrice - s.price) / s.price : 0;
     const effectiveChangePct =
-      q.changePct !== undefined && (isInitialSync || newPrice === s.price)
+      q.changePct !== undefined && Number.isFinite(q.changePct)
         ? q.changePct
         : deltaPct;
 

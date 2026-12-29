@@ -1,12 +1,9 @@
 import { type FormEvent, useEffect, useMemo, useState } from 'react';
 import {
-  Activity,
   ArrowDownRight,
   ArrowLeftRight,
   ArrowUpRight,
   Check,
-  ChevronDown,
-  ChevronUp,
   Clock,
   ExternalLink,
   Flag,
@@ -87,6 +84,20 @@ function AreaLabel({ label }: { label: string }) {
       {label}
     </span>
   );
+}
+
+function getDisplayChange(
+  priceFeedMode: PriceFeedMode,
+  stock: { lastChangePct: number; marketChangePct?: number }
+): { pct: number; isDayChange: boolean } {
+  if (
+    priceFeedMode === 'yahoo' &&
+    typeof stock.marketChangePct === 'number' &&
+    Number.isFinite(stock.marketChangePct)
+  ) {
+    return { pct: stock.marketChangePct, isDayChange: true };
+  }
+  return { pct: stock.lastChangePct, isDayChange: false };
 }
 
 function isFiniteNumber(value: unknown): value is number {
@@ -175,7 +186,6 @@ export function PlayScreen({
   const [avgCostDraft, setAvgCostDraft] = useState('');
   const [avgCostCurrency, setAvgCostCurrency] = useState<'JPY' | 'USD'>('JPY');
   const [avgCostError, setAvgCostError] = useState<string | null>(null);
-  const [showSentimentChart, setShowSentimentChart] = useState(true);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowClock(new Date()), 1000);
@@ -766,9 +776,15 @@ export function PlayScreen({
               </div>
             </div>
           )}
+        </section>
 
-          {/* Row 3: Secondary Stats, Realtime Price Controls & Action Feedback */}
-          <div className="pt-2.5 border-t border-[#EEEAE0] space-y-2">
+        {/* Featured Market Info & Sentiment Chart Card (Always Visible & Sticky) */}
+        <section
+          aria-label="価格更新・相場情報・地合いグラフ"
+          className="sticky top-14 z-10 bg-white border border-[#254E70]/30 rounded-xl p-3.5 sm:p-4 space-y-2.5 shadow-sm"
+        >
+          {/* B-3: Secondary Stats & Realtime Price Controls */}
+          <div className="space-y-2">
             <div>
               <AreaLabel label="B-3：価格更新・相場情報" />
             </div>
@@ -901,54 +917,22 @@ export function PlayScreen({
                       </span>
                     </span>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => setShowSentimentChart((prev) => !prev)}
-                    aria-expanded={showSentimentChart}
-                    className="inline-flex items-center gap-1 ml-1 px-2 py-0.5 rounded-md border border-[#D4CEC0] bg-white hover:bg-[#FAF8F4] text-[11px] font-bold text-[#1C1F22] transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <Activity className="w-3 h-3 text-[#185B43]" />
-                    地合いグラフ
-                    {showSentimentChart ? (
-                      <ChevronUp className="w-3 h-3 text-[#5A6068]" />
-                    ) : (
-                      <ChevronDown className="w-3 h-3 text-[#5A6068]" />
-                    )}
-                  </button>
                 </div>
               ) : (
-                <div className="flex flex-wrap items-center gap-2">
-                  <p className="text-xs font-medium text-[#5A6068]">
-                    擬似相場進行中（1秒＝1秒）
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => setShowSentimentChart((prev) => !prev)}
-                    aria-expanded={showSentimentChart}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[#D4CEC0] bg-white hover:bg-[#FAF8F4] text-[11px] font-bold text-[#1C1F22] transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <Activity className="w-3 h-3 text-[#185B43]" />
-                    地合いグラフ
-                    {showSentimentChart ? (
-                      <ChevronUp className="w-3 h-3 text-[#5A6068]" />
-                    ) : (
-                      <ChevronDown className="w-3 h-3 text-[#5A6068]" />
-                    )}
-                  </button>
-                </div>
+                <p className="text-xs font-medium text-[#5A6068]">
+                  擬似相場進行中（1秒＝1秒）
+                </p>
               )
             )}
 
-            {isRealtime && showSentimentChart && (
-              <MarketSentimentChart
-                benchmarks={state.marketBenchmarks}
-                flaggedStocks={flaggedChartStocks}
-                selectedStock={selectedChartStock}
-                marketDropThresholdPct={marketDropThresholdPct}
-                onChangeMarketDropThresholdPct={onChangeMarketDropThresholdPct}
-                priceFeedMode={state.priceFeedMode}
-              />
-            )}
+            <MarketSentimentChart
+              benchmarks={state.marketBenchmarks}
+              flaggedStocks={flaggedChartStocks}
+              selectedStock={selectedChartStock}
+              marketDropThresholdPct={marketDropThresholdPct}
+              onChangeMarketDropThresholdPct={onChangeMarketDropThresholdPct}
+              priceFeedMode={state.priceFeedMode}
+            />
 
             {isRealtime && livePricesError && (
               <p role="alert" className="text-xs text-[#B84432] font-medium">
@@ -1063,7 +1047,8 @@ export function PlayScreen({
               {state.stockDefinitions.map((def) => {
                 const s = state.stocks[def.id];
                 const isSelected = def.id === selectedDef.id;
-                const isUp = s.lastChangePct >= 0;
+                const cardChange = getDisplayChange(state.priceFeedMode, s);
+                const isUp = cardChange.pct >= 0;
                 const cardStopLoss = getStopLossInfo(s, stopLossPct, {
                   def,
                   benchmarks: state.marketBenchmarks,
@@ -1140,24 +1125,22 @@ export function PlayScreen({
                           </p>
                           <p
                             className={`text-[11px] font-mono tabular-nums flex flex-wrap items-center gap-x-1 ${
-                              s.lastChangePct === 0
+                              cardChange.pct === 0
                                 ? 'text-[#5A6068]'
                                 : isUp
                                   ? 'text-[#185B43]'
                                   : 'text-[#B84432]'
                             }`}
                           >
-                            {s.lastChangePct !== 0 &&
+                            {cardChange.pct !== 0 &&
                               (isUp ? (
                                 <ArrowUpRight className="w-3 h-3" />
                               ) : (
                                 <ArrowDownRight className="w-3 h-3" />
                               ))}
                             <span>
-                              {state.priceFeedMode === 'yahoo' && s.marketChangePct !== undefined
-                                ? '前日比 '
-                                : '直近 '}
-                              {formatSignedPct(s.lastChangePct)}
+                              {cardChange.isDayChange ? '前日比 ' : '直近 '}
+                              {formatSignedPct(cardChange.pct)}
                             </span>
                             {state.priceFeedMode === 'yahoo' &&
                               s.nativeCurrency === 'USD' &&
@@ -1271,16 +1254,23 @@ export function PlayScreen({
                       {formatUsd(selectedStock.nativePrice)}
                     </p>
                   )}
-                <p
-                  className={`text-xs font-mono tabular-nums ${
-                    selectedStock.lastChangePct >= 0 ? 'text-[#185B43]' : 'text-[#B84432]'
-                  }`}
-                >
-                  {state.priceFeedMode === 'yahoo' && selectedStock.marketChangePct !== undefined
-                    ? '前日比 '
-                    : ''}
-                  {formatSignedPct(selectedStock.lastChangePct)}
-                </p>
+                {(() => {
+                  const selectedChange = getDisplayChange(state.priceFeedMode, selectedStock);
+                  return (
+                    <p
+                      className={`text-xs font-mono tabular-nums ${
+                        selectedChange.pct === 0
+                          ? 'text-[#5A6068]'
+                          : selectedChange.pct > 0
+                            ? 'text-[#185B43]'
+                            : 'text-[#B84432]'
+                      }`}
+                    >
+                      {selectedChange.isDayChange ? '前日比 ' : '直近 '}
+                      {formatSignedPct(selectedChange.pct)}
+                    </p>
+                  );
+                })()}
                 {selectedStock.quoteUrl && (
                   <a
                     href={selectedStock.quoteUrl}
