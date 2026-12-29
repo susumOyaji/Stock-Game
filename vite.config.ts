@@ -1,3 +1,4 @@
+import { cloudflare } from '@cloudflare/vite-plugin';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
@@ -5,13 +6,14 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
+  const enableCloudflare = process.env.EXPRESS_DEV !== '1';
   return {
     plugins: [
       react(),
       tailwindcss(),
-      // Copies src/assets into dist/ so root-relative URLs like
-      // "/src/assets/images/..." (e.g. generate_image output) still resolve
-      // in production builds. Do not remove.
+      ...(enableCloudflare ? [cloudflare()] : []),
+      // Copies src/assets into the client build output so root-relative URLs like
+      // "/src/assets/images/..." still resolve in production builds. Do not remove.
       {
         name: 'copy-unbundled-src-assets',
         apply: 'build',
@@ -19,11 +21,28 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
           const srcAssets = path.resolve(__dirname, 'src/assets');
-          const distAssets = path.resolve(distDir, 'src/assets');
-          if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
-            fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+          if (!fs.existsSync(srcAssets)) {
+            return;
+          }
+          const envName = this.environment?.name;
+          if (envName && envName !== 'client') {
+            return;
+          }
+          const envOutDir = this.environment?.config?.build?.outDir;
+          const candidates = [
+            envOutDir ? path.resolve(__dirname, envOutDir) : null,
+            path.resolve(__dirname, '.cloudflare/output/v1/workers/default/assets'),
+            path.resolve(__dirname, 'dist/client'),
+            path.resolve(__dirname, 'dist'),
+          ].filter((p): p is string => Boolean(p));
+
+          const targetDir = candidates.find((p) => fs.existsSync(p));
+          if (targetDir) {
+            fs.cpSync(srcAssets, path.resolve(targetDir, 'src/assets'), {
+              recursive: true,
+              force: true,
+            });
           }
         },
       },

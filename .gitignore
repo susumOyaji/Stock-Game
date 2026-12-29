@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+.cloudflare/
+.wrangler/
+.dev.vars
