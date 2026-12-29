@@ -1,4 +1,4 @@
-import { Difficulty, MarketEvent, PriceFeedMode, PriceFetchIntervalSec, StockDefinition } from './types';
+import { Difficulty, PriceFeedMode, PriceFetchIntervalSec, StockDefinition } from './types';
 import { StorageWriteResult, safeGetItem, safeSetItem } from './storage';
 
 export const TARGET_MULTIPLIER = 10;
@@ -115,8 +115,6 @@ export const SPEED_INTERVAL_MS: Record<1, number> = {
 };
 
 export const HERO_IMAGE_PATH = '/src/assets/images/hero_kabu_board_1797740273774.jpg';
-export const RISE_IMAGE_PATH = '/src/assets/images/event_market_rise_1797740271316.jpg';
-export const STORM_IMAGE_PATH = '/src/assets/images/event_market_storm_1797740273410.jpg';
 export const TROPHY_IMAGE_PATH = '/src/assets/images/rank_investor_trophy_1797740274059.jpg';
 
 export function formatElapsedPeriod(totalSeconds: number): string {
@@ -549,127 +547,3 @@ export function resolveRosterDefinitions(
   }
   return resolved;
 }
-
-export const MARKET_EVENTS: MarketEvent[] = [
-  {
-    id: 'ai_boom',
-    title: 'AI半導体・設備投資ラッシュ',
-    headline: '次世代AIチップと自動化の受注が過去最高を更新',
-    flavor: '大手テックや半導体への投資が加速。ハイテク・AI関連を中心に強い買い意欲が広がる見通し。',
-    tone: 'bull',
-    globalShift: 0.03,
-    sectorImpacts: { tech: 0.14, energy: 0.05, finance: 0.03 },
-    hintText: 'テクノロジー・AIが大きく有利 · 商社・金融にも波及',
-  },
-  {
-    id: 'rate_hike',
-    title: '中央銀行が利上げを発表',
-    headline: '景気過熱を抑えるため金利が引き上げられる',
-    flavor: '金利上昇で銀行の収益改善が期待される一方、借入の多い成長株やハイテク株には逆風となりやすい。',
-    tone: 'theme',
-    globalShift: -0.01,
-    sectorImpacts: { finance: 0.13, tech: -0.08, bio: -0.06, food: 0.02 },
-    hintText: '金融・銀行が有利 · ハイテクは逆風',
-  },
-  {
-    id: 'green_policy',
-    title: '脱炭素・エネルギー資源投資が拡大',
-    headline: '政府・企業がインフラ・資源開発への大型投資を決定',
-    flavor: 'エネルギー・資源・商社に強い追い風。自動車や鉄道などのインフラ関連も底堅い動きに。',
-    tone: 'bull',
-    globalShift: 0.025,
-    sectorImpacts: { energy: 0.14, infra: 0.07, tech: 0.03 },
-    hintText: '商社・資源が絶好調 · インフラも追い風',
-  },
-  {
-    id: 'bio_breakthrough',
-    title: '新薬の最終治験が成功',
-    headline: '画期的な治療薬が承認間近と報道',
-    flavor: '市場の期待が製薬・ヘルスケアに集中。業績改善期待から買いが入りやすい展開。',
-    tone: 'theme',
-    globalShift: 0.015,
-    sectorImpacts: { bio: 0.19, food: 0.01, tech: 0.01 },
-    hintText: '製薬・ヘルスケアに特大チャンス',
-  },
-  {
-    id: 'inbound_surge',
-    title: '記録的なインバウンド・消費拡大',
-    headline: '訪日客数と個人消費が過去最高を更新',
-    flavor: '鉄道・観光インフラや食品・エンタメ企業の売上が大幅に伸長。安定した追い風が吹きそう。',
-    tone: 'bull',
-    globalShift: 0.03,
-    sectorImpacts: { infra: 0.11, food: 0.09, finance: 0.04 },
-    hintText: 'インフラ・鉄道と食品・エンタメが堅調',
-  },
-  {
-    id: 'global_shock',
-    title: '世界同時株安ショック',
-    headline: '海外市場の急落を受けて投資家心理が一気に悪化',
-    flavor: 'リスク回避の売りが全面に広がる局面。生活必需品・金（ゴールド）・「分散防御」が守りの鍵を握る。',
-    tone: 'bear',
-    globalShift: -0.1,
-    sectorImpacts: { tech: -0.11, bio: -0.07, finance: -0.07, energy: -0.04, infra: -0.04, food: 0.01 },
-    hintText: '全面安に警戒 · 金・生活必需品・分散防御が有効',
-    isCrash: true,
-  },
-  {
-    id: 'supply_crunch',
-    title: '原材料・物流コストの高騰',
-    headline: '資源高と供給網の停滞で企業収益に懸念',
-    flavor: '総合商社・資源・金には追い風となる場合があるが、製造・ハイテクはやや圧迫。',
-    tone: 'bear',
-    globalShift: -0.035,
-    sectorImpacts: { energy: 0.09, food: -0.03, tech: -0.05, infra: -0.05, bio: -0.02 },
-    hintText: '商社・資源は耐性あり · 他の業種は慎重に',
-  },
-  {
-    id: 'bio_delay',
-    title: '臨床試験の一時中断ニュース',
-    headline: '規制当局が一部パイプラインの追加調査を要請',
-    flavor: '製薬セクターに売り圧力。一方で資金がディフェンシブな食品・インフラ株へ逃避しやすい展開。',
-    tone: 'bear',
-    globalShift: -0.02,
-    sectorImpacts: { bio: -0.14, food: 0.06, infra: 0.05, finance: 0.02 },
-    hintText: '製薬は下落リスク · 資金の逃避先に注目',
-  },
-  {
-    id: 'earnings_beat',
-    title: '上場企業の好決算シーズン',
-    headline: '主要企業の約7割が市場予想を上回る増益を発表',
-    flavor: '地合いは明るく、幅広い業種に買い戻しが入る展開。業績上方修正への期待も高まっている。',
-    tone: 'bull',
-    globalShift: 0.05,
-    sectorImpacts: { tech: 0.06, finance: 0.06, food: 0.04, infra: 0.04, energy: 0.04, bio: 0.05 },
-    hintText: '全体が底上げされる追い風相場',
-  },
-  {
-    id: 'inflation_wave',
-    title: '物価上昇と賃上げサイクル',
-    headline: '生活防衛意識が高まり、価格転嫁力のある企業に注目',
-    flavor: '食品・金融・金が選好されやすい。現金のままでは実質的な価値が目減りしやすい局面。',
-    tone: 'theme',
-    globalShift: 0.015,
-    sectorImpacts: { food: 0.09, finance: 0.08, infra: 0.03, tech: -0.02, bio: -0.02 },
-    hintText: '食品と金融に資金が集まりやすい',
-  },
-  {
-    id: 'steady_quarter',
-    title: '穏やかなレンジ相場',
-    headline: '大きな材料に乏しく、次の決算を待つ落ち着いた展開',
-    flavor: '急騰急落は起きにくい。値動きの落ち着いた銘柄への仕込みや、分散のバランス調整に最適な局面。',
-    tone: 'neutral',
-    globalShift: 0.01,
-    sectorImpacts: { infra: 0.03, food: 0.03, energy: 0.02, finance: 0.02 },
-    hintText: '仕込みとリバランスに適した落ち着いた相場',
-  },
-  {
-    id: 'liquidity_rally',
-    title: '金融緩和とリスクオン相場',
-    headline: '市場への資金流入が加速し、成長株を中心に全面高',
-    flavor: '攻撃力の高いテクノロジー・AI・エンタメが大きく躍動するボーナスタイム。',
-    tone: 'bull',
-    globalShift: 0.065,
-    sectorImpacts: { tech: 0.11, bio: 0.08, energy: 0.06, finance: 0.04 },
-    hintText: '攻撃的な成長株が特に有利な追い風局面',
-  },
-];

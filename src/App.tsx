@@ -50,7 +50,6 @@ import {
   saveGameStateWithResult,
   stepRealtimeTick,
   updateStockAvgCost,
-  updateStockShares,
 } from './game/engine';
 import { StorageWriteResult, checkLocalStorageAvailability } from './game/storage';
 import {
@@ -663,14 +662,17 @@ export default function App() {
     });
   };
 
-  const handleUpdateStock = (updated: StockDefinition) => {
+  const handleUpdateStock = (
+    updated: StockDefinition,
+    position?: { avgCost: number; avgCostUsd?: number; shares: number }
+  ) => {
     if (updated.isCustom) {
       setCustomStocks((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
     } else {
       setStockOverrides((prev) => ({ ...prev, [updated.id]: updated }));
     }
 
-    // Sync active game definition immediately so edits reflect without losing progress
+    // Sync active game definition & position immediately so edits reflect without losing progress
     const prevActive = gameState?.stockDefinitions.find((d) => d.id === updated.id);
     const identityChanged =
       Boolean(prevActive) &&
@@ -681,9 +683,23 @@ export default function App() {
       const nextStockNews = identityChanged
         ? Object.fromEntries(Object.entries(prev.stockNews).filter(([k]) => k !== updated.id))
         : prev.stockNews;
+      const existingStock = prev.stocks[updated.id];
+      const nextStocks =
+        position && existingStock
+          ? {
+              ...prev.stocks,
+              [updated.id]: {
+                ...existingStock,
+                avgCost: position.avgCost,
+                avgCostUsd: position.avgCostUsd,
+                shares: position.shares,
+              },
+            }
+          : prev.stocks;
       return {
         ...prev,
         stockDefinitions: prev.stockDefinitions.map((d) => (d.id === updated.id ? updated : d)),
+        stocks: nextStocks,
         stockNews: nextStockNews,
         toastMessage: `「${updated.name}」の銘柄設定を更新しました`,
       };
@@ -821,10 +837,6 @@ export default function App() {
     setGameState((prev) => (prev ? updateStockAvgCost(prev, stockId, newAvgCost, options) : prev));
   };
 
-  const handleUpdateShares = (stockId: string, newShares: number) => {
-    setGameState((prev) => (prev ? updateStockShares(prev, stockId, newShares) : prev));
-  };
-
   const handleFinishRealtime = (reason: 'all_stop_loss' | 'manual' = 'manual') => {
     setGameState((prev) => {
       if (!prev) return prev;
@@ -908,11 +920,9 @@ export default function App() {
       ) : (
         <PlayScreen
           state={gameState}
-          bestClearSeconds={highScore?.bestClearSeconds ?? null}
           onBuy={handleBuy}
           onSell={handleSell}
           onUpdateAvgCost={handleUpdateAvgCost}
-          onUpdateShares={handleUpdateShares}
           onFinishRealtime={handleFinishRealtime}
           onToggleMute={handleToggleMute}
           onReturnHome={handleReturnHome}
@@ -944,6 +954,8 @@ export default function App() {
           customStocks={customStocks}
           stockOverrides={stockOverrides}
           hiddenCatalogIds={hiddenCatalogIds}
+          currentStocks={gameState?.stocks}
+          usdJpyRate={gameState?.usdJpyRate ?? null}
           onApply={handleApplyRoster}
           onAddCustom={handleAddCustomStock}
           onUpdateStock={handleUpdateStock}

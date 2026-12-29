@@ -14,7 +14,7 @@ import {
 import { INVESTOR_PRESETS, STOCK_CATALOG } from '../game/data';
 import { formatYen } from '../game/engine';
 import { formatSummaryToJa } from '../game/marketTermsJa';
-import { GroundedSource, SectorId, StockDefinition } from '../game/types';
+import { GroundedSource, SectorId, StockDefinition, StockState } from '../game/types';
 import { SectorEmblem } from './SectorEmblem';
 
 interface RosterModalProps {
@@ -22,9 +22,14 @@ interface RosterModalProps {
   customStocks: StockDefinition[];
   stockOverrides: Record<string, StockDefinition>;
   hiddenCatalogIds: string[];
+  currentStocks?: Record<string, StockState>;
+  usdJpyRate?: number | null;
   onApply: (nextIds: string[]) => void;
   onAddCustom: (stock: StockDefinition) => void;
-  onUpdateStock: (stock: StockDefinition) => void;
+  onUpdateStock: (
+    stock: StockDefinition,
+    position?: { avgCost: number; avgCostUsd?: number; shares: number }
+  ) => void;
   onResetOverride: (id: string) => void;
   onDeleteStock: (id: string) => void;
   onRestoreHiddenCatalog: () => void;
@@ -105,6 +110,8 @@ export function RosterModal({
   customStocks,
   stockOverrides,
   hiddenCatalogIds,
+  currentStocks,
+  usdJpyRate,
   onApply,
   onAddCustom,
   onUpdateStock,
@@ -125,6 +132,9 @@ export function RosterModal({
   const [priceInput, setPriceInput] = useState('5000');
   const [risk, setRisk] = useState<RiskProfile>('mid');
   const [summaryInput, setSummaryInput] = useState('');
+  const [avgCostInput, setAvgCostInput] = useState('');
+  const [avgCostCurrency, setAvgCostCurrency] = useState<'JPY' | 'USD'>('JPY');
+  const [sharesInput, setSharesInput] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [lookupLoading, setLookupLoading] = useState(false);
   const [lookupMessage, setLookupMessage] = useState<string | null>(null);
@@ -153,6 +163,12 @@ export function RosterModal({
       : allTargets.filter((item) => item.marketLabel === marketFilter);
   const canDeleteAny = allTargets.length > 1;
 
+  const effectiveFxRate =
+    typeof usdJpyRate === 'number' && Number.isFinite(usdJpyRate) && usdJpyRate > 0
+      ? usdJpyRate
+      : 150;
+  const isUsdFormMarket = marketLabel === '米国株' || marketLabel === '米国ETF';
+
   const resetFormFields = () => {
     setEditingStock(null);
     setName('');
@@ -162,12 +178,24 @@ export function RosterModal({
     setPriceInput('5000');
     setRisk('mid');
     setSummaryInput('');
+    setAvgCostInput('');
+    setAvgCostCurrency('JPY');
+    setSharesInput('');
     setFormError(null);
     setLookupMessage(null);
     setLookupError(null);
   };
 
   const openEditForm = (item: StockDefinition) => {
+    const live = currentStocks?.[item.id];
+    const isUsd =
+      item.marketLabel === '米国株' ||
+      item.marketLabel === '米国ETF' ||
+      live?.nativeCurrency === 'USD';
+    const initialShares = live ? live.shares : item.defaultShares ?? 0;
+    const initialAvgCostJpy = live ? live.avgCost : item.defaultAvgCost ?? 0;
+    const initialAvgCostUsd = live ? live.avgCostUsd : item.defaultAvgCostUsd;
+
     setEditingStock(item);
     setName(item.name);
     setTicker(item.ticker);
@@ -176,10 +204,35 @@ export function RosterModal({
     setPriceInput(String(item.basePrice));
     setRisk(inferRiskProfile(item.volatility));
     setSummaryInput(formatSummaryToJa(item.roleSummary));
+    setSharesInput(initialShares > 0 ? String(initialShares) : '');
+    if (isUsd && typeof initialAvgCostUsd === 'number' && initialAvgCostUsd > 0) {
+      setAvgCostCurrency('USD');
+      setAvgCostInput(String(initialAvgCostUsd));
+    } else if (initialAvgCostJpy > 0) {
+      setAvgCostCurrency('JPY');
+      setAvgCostInput(String(initialAvgCostJpy));
+    } else {
+      setAvgCostCurrency(isUsd ? 'USD' : 'JPY');
+      setAvgCostInput('');
+    }
     setFormError(null);
     setLookupMessage(null);
     setLookupError(null);
     setTab('custom');
+  };
+
+  const handleSwitchAvgCostCurrency = (nextCur: 'JPY' | 'USD') => {
+    if (nextCur === avgCostCurrency) return;
+    const raw = avgCostInput.trim();
+    const num = Number(raw);
+    if (raw && Number.isFinite(num) && num > 0) {
+      if (nextCur === 'USD') {
+        setAvgCostInput((num / effectiveFxRate).toFixed(2));
+      } else {
+        setAvgCostInput(String(Math.round(num * effectiveFxRate)));
+      }
+    }
+    setAvgCostCurrency(nextCur);
   };
 
   const handleLookupStock = async () => {
@@ -327,6 +380,64 @@ export function RosterModal({
       return;
     }
 
+    const rawAvg = avgCostInput.trim();
+    let nextAvgCost = 0;
+    let nextAvgCostUsd: number | undefined = undefined;
+    if (rawAvg !== '') {
+      const parsedAvg = Number(rawAvg);
+      const useUsd = isUsdFormMarket && avgCostCurrency === 'USD';
+      if (useUsd) {
+        if (!Number.isFinite(parsedAvg) || parsedAvg < 0 || parsedAvg > 1000000) {
+          setFormError('取得単価（USD）は $0 〜 $1,000,000 の間で入力してください。');
+          return;
+        }
+        if (parsedAvg > 0 && parsedAvg < 0.01) {
+          setFormError('取得単価（USD）は $0.01 以上、または空欄（未設定）で入力してください。');
+          return;
+        }
+        if (parsedAvg > 0) {
+          nextAvgCostUsd = Math.round(parsedAvg * 100) / 100;
+          nextAvgCost = Math.round(nextAvgCostUsd * effectiveFxRate * 100) / 100;
+        }
+      } else {
+        if (!Number.isFinite(parsedAvg) || parsedAvg < 0 || parsedAvg > 100000000) {
+          setFormError('取得単価は 0円 〜 100,000,000円 の間で入力してください。');
+          return;
+        }
+        if (parsedAvg > 0 && parsedAvg < 1) {
+          setFormError('取得単価は 1円 以上、または空欄（未設定）で入力してください。');
+          return;
+        }
+        if (parsedAvg > 0) {
+          nextAvgCost = Math.round(parsedAvg * 100) / 100;
+        }
+      }
+    }
+
+    const rawShares = sharesInput.trim();
+    let nextShares = 0;
+    if (rawShares !== '') {
+      const parsedShares = Number(rawShares);
+      if (
+        !Number.isFinite(parsedShares) ||
+        !Number.isInteger(parsedShares) ||
+        parsedShares < 0 ||
+        parsedShares > 100000000
+      ) {
+        setFormError('保有株数は 0 〜 100,000,000 の整数で入力してください。');
+        return;
+      }
+      nextShares = parsedShares;
+    }
+
+    if (nextShares > 0 && nextAvgCost <= 0) {
+      const live = editingStock ? currentStocks?.[editingStock.id] : undefined;
+      nextAvgCost = live && live.price > 0 ? live.price : parsedPrice;
+      if (isUsdFormMarket && live?.nativeCurrency === 'USD' && live.nativePrice && live.nativePrice > 0) {
+        nextAvgCostUsd = live.nativePrice;
+      }
+    }
+
     const sectorMeta = SECTOR_OPTIONS.find((s) => s.id === sector) ?? SECTOR_OPTIONS[0];
     const volatility = risk === 'low' ? 0.06 : risk === 'high' ? 0.17 : 0.1;
     const starAttack = risk === 'low' ? 2 : risk === 'high' ? 5 : 3;
@@ -352,8 +463,15 @@ export function RosterModal({
         accentHex: sectorMeta.color,
         starAttack,
         starDefense,
+        defaultAvgCost: nextAvgCost > 0 ? nextAvgCost : undefined,
+        defaultAvgCostUsd: nextAvgCostUsd,
+        defaultShares: nextShares > 0 ? nextShares : undefined,
       };
-      onUpdateStock(updatedStock);
+      onUpdateStock(updatedStock, {
+        avgCost: nextAvgCost,
+        avgCostUsd: nextAvgCostUsd,
+        shares: nextShares,
+      });
       resetFormFields();
       setTab('catalog');
       return;
@@ -375,6 +493,9 @@ export function RosterModal({
       starAttack,
       starDefense,
       isCustom: true,
+      defaultAvgCost: nextAvgCost > 0 ? nextAvgCost : undefined,
+      defaultAvgCostUsd: nextAvgCostUsd,
+      defaultShares: nextShares > 0 ? nextShares : undefined,
     };
 
     onAddCustom(newStock);
@@ -738,6 +859,18 @@ export function RosterModal({
                           <span>{formatYen(item.basePrice)}</span>
                           <span className="text-[#5A6068]">{item.marketLabel === '日本株' && !item.isIndex && !item.isSafeHaven ? '100株単位' : '1株単位'}</span>
                         </div>
+                        {(() => {
+                          const live = currentStocks?.[item.id];
+                          const sh = live ? live.shares : item.defaultShares ?? 0;
+                          const cost = live ? live.avgCost : item.defaultAvgCost ?? 0;
+                          if (sh <= 0 && cost <= 0) return null;
+                          return (
+                            <p className="text-[10px] font-mono tabular-nums text-[#254E70] truncate">
+                              {sh > 0 ? `保有 ${sh.toLocaleString('ja-JP')}株` : '未保有'}
+                              {cost > 0 ? ` · 単価 ${formatYen(cost)}` : ''}
+                            </p>
+                          );
+                        })()}
                       </button>
 
                       <div className="pt-1.5 border-t border-[#EEEAE0] flex items-center justify-between gap-2 text-[11px]">
@@ -1196,6 +1329,91 @@ export function RosterModal({
                     ))}
                   </div>
                 </div>
+              </div>
+
+              <div className="p-3.5 rounded-lg border border-[#E2DCD0] bg-[#FAF8F3] space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[#1C1F22]">取得単価・保有株数（任意）</span>
+                  {isUsdFormMarket && (
+                    <div className="inline-flex p-0.5 bg-[#ECE7DC] rounded-md">
+                      {(['USD', 'JPY'] as const).map((cur) => (
+                        <button
+                          key={cur}
+                          type="button"
+                          onClick={() => handleSwitchAvgCostCurrency(cur)}
+                          className={`px-2 py-0.5 text-[10px] font-bold rounded transition-colors whitespace-nowrap ${
+                            avgCostCurrency === cur
+                              ? 'bg-white text-[#1C1F22] shadow-sm'
+                              : 'text-[#5A6068] hover:text-[#1C1F22]'
+                          }`}
+                        >
+                          {cur === 'USD' ? 'USD ($)' : 'JPY (円)'}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="block">
+                    <span className="text-[11px] font-bold text-[#5A6068] block mb-1">
+                      平均取得単価（{isUsdFormMarket && avgCostCurrency === 'USD' ? 'USD' : '円'}）
+                    </span>
+                    <div className="relative">
+                      {isUsdFormMarket && avgCostCurrency === 'USD' && (
+                        <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-xs font-mono font-bold text-[#5A6068]">
+                          $
+                        </span>
+                      )}
+                      <input
+                        type="number"
+                        inputMode="decimal"
+                        step="any"
+                        min={0}
+                        max={isUsdFormMarket && avgCostCurrency === 'USD' ? 1000000 : 100000000}
+                        value={avgCostInput}
+                        onChange={(e) => setAvgCostInput(e.target.value)}
+                        placeholder={isUsdFormMarket && avgCostCurrency === 'USD' ? '例：120.50' : '未設定'}
+                        className={`w-full py-2 text-sm font-mono tabular-nums bg-white border border-[#D4CEC0] rounded-lg focus:outline-none focus:border-[#185B43] ${
+                          isUsdFormMarket && avgCostCurrency === 'USD' ? 'pl-6 pr-3' : 'pl-3 pr-8'
+                        }`}
+                      />
+                      {!(isUsdFormMarket && avgCostCurrency === 'USD') && (
+                        <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-[#5A6068]">
+                          円
+                        </span>
+                      )}
+                    </div>
+                  </label>
+
+                  <label className="block">
+                    <span className="text-[11px] font-bold text-[#5A6068] block mb-1">
+                      保有株数（株）
+                    </span>
+                    <div className="relative">
+                      <input
+                        type="number"
+                        inputMode="numeric"
+                        step={1}
+                        min={0}
+                        max={100000000}
+                        value={sharesInput}
+                        onChange={(e) => setSharesInput(e.target.value)}
+                        placeholder="0"
+                        className="w-full py-2 pl-3 pr-8 text-sm font-mono tabular-nums bg-white border border-[#D4CEC0] rounded-lg focus:outline-none focus:border-[#185B43]"
+                      />
+                      <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-[#5A6068]">
+                        株
+                      </span>
+                    </div>
+                  </label>
+                </div>
+
+                <p className="text-[10.5px] text-[#5A6068] leading-relaxed">
+                  {isUsdFormMarket && avgCostCurrency === 'USD'
+                    ? `1ドル = ${effectiveFxRate.toFixed(2)}円${usdJpyRate == null ? '（概算）' : ''}で円換算して損切り判定に反映します。`
+                    : '空欄または 0 で未設定・未保有になります。保有株数を 1 以上にして単価が空欄の場合は参考株価で設定されます。'}
+                </p>
               </div>
 
               <label className="block">

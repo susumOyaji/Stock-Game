@@ -30,6 +30,9 @@ export interface StockDefinition {
   isCustom?: boolean;
   isIndex?: boolean;
   isSafeHaven?: boolean;
+  defaultAvgCost?: number;
+  defaultAvgCostUsd?: number;
+  defaultShares?: number;
 }
 
 export interface MarketEvent {

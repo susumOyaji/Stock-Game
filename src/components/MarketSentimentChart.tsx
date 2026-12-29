@@ -379,6 +379,9 @@ export function MarketSentimentChart({
       {/* Header row */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+          <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#F2EEE5] border border-[#DDD6C6] text-[10px] font-bold text-[#5A6068] tracking-wide whitespace-nowrap shrink-0 leading-none select-text">
+            C：地合いグラフエリア
+          </span>
           <span className="font-bold text-[#1C1F22]">
             {axisOverlay
               ? `地合いグラフ（日経平均・日単位）＋ ${axisOverlay.stock.name} 株価`

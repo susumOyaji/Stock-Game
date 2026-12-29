@@ -50,7 +50,6 @@ import { SectorEmblem } from './SectorEmblem';
 
 interface PlayScreenProps {
   state: GameState;
-  bestClearSeconds?: number | null;
   onBuy: (stockId: string, shares: number) => void;
   onSell: (stockId: string, shares: number) => void;
   onUpdateAvgCost: (
@@ -58,7 +57,6 @@ interface PlayScreenProps {
     newAvgCost: number,
     options?: { avgCostUsd?: number }
   ) => void;
-  onUpdateShares: (stockId: string, newShares: number) => void;
   onFinishRealtime: (reason?: 'all_stop_loss' | 'manual') => void;
   stopLossPct: number;
   onChangeStopLossPct: (pct: number) => void;
@@ -83,7 +81,13 @@ interface PlayScreenProps {
   onManualSave?: () => void;
 }
 
-const QTY_OPTIONS = [1, 5, 10] as const;
+function AreaLabel({ label }: { label: string }) {
+  return (
+    <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#F2EEE5] border border-[#DDD6C6] text-[10px] font-bold text-[#5A6068] tracking-wide whitespace-nowrap shrink-0 leading-none select-text">
+      {label}
+    </span>
+  );
+}
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
@@ -142,7 +146,6 @@ export function PlayScreen({
   onBuy,
   onSell,
   onUpdateAvgCost,
-  onUpdateShares,
   onFinishRealtime,
   stopLossPct,
   onChangeStopLossPct,
@@ -167,16 +170,11 @@ export function PlayScreen({
   onManualSave,
 }: PlayScreenProps) {
   const [selectedId, setSelectedId] = useState<string>(state.stockDefinitions[0]?.id ?? '');
-  const [qtyMode, setQtyMode] = useState<1 | 5 | 10 | 'half' | 'max'>(1);
   const [nowClock, setNowClock] = useState(() => new Date());
   const [isEditingAvgCost, setIsEditingAvgCost] = useState(false);
   const [avgCostDraft, setAvgCostDraft] = useState('');
   const [avgCostCurrency, setAvgCostCurrency] = useState<'JPY' | 'USD'>('JPY');
   const [avgCostError, setAvgCostError] = useState<string | null>(null);
-  const [isEditingShares, setIsEditingShares] = useState(false);
-  const [sharesDraft, setSharesDraft] = useState('');
-  const [sharesError, setSharesError] = useState<string | null>(null);
-  const [jpOddLot, setJpOddLot] = useState(false);
   const [showSentimentChart, setShowSentimentChart] = useState(true);
 
   useEffect(() => {
@@ -213,34 +211,16 @@ export function PlayScreen({
   const selectedStock = state.stocks[selectedDef.id];
   const baseLotSize = getLotSize(selectedDef);
   const isJpStock = baseLotSize === 100;
-  const lotSize = isJpStock && jpOddLot ? 1 : baseLotSize;
+  const lotSize = baseLotSize;
   const isJpLot = lotSize === 100;
   const lotCost = selectedStock.price * lotSize;
-  const heldLots = Math.floor(selectedStock.shares / lotSize);
-  const halfSellLots = heldLots >= 1 ? Math.max(1, Math.floor(heldLots / 2)) : 0;
-  const halfSellShares =
-    halfSellLots > 0
-      ? halfSellLots * lotSize
-      : selectedStock.shares > 0
-        ? Math.max(1, Math.floor(selectedStock.shares / 2))
-        : 0;
-  const buyShares = qtyMode === 'max' || qtyMode === 'half' ? 0 : qtyMode * lotSize;
-  const sellShares =
-    qtyMode === 'max'
-      ? selectedStock.shares
-      : qtyMode === 'half'
-        ? halfSellShares
-        : Math.min(qtyMode * lotSize, selectedStock.shares);
-  const requiredBuyCost = buyShares * selectedStock.price;
+  const buyShares = lotSize;
+  const sellShares = Math.min(lotSize, selectedStock.shares);
   const canBuy = buyShares > 0;
   const canSell = sellShares > 0 && selectedStock.shares >= sellShares;
   const projectedSellProfit =
     canSell && selectedStock.shares > 0
       ? (selectedStock.price - selectedStock.avgCost) * sellShares
-      : 0;
-  const unrealized =
-    selectedStock.shares > 0
-      ? (selectedStock.price - selectedStock.avgCost) * selectedStock.shares
       : 0;
   const selectedBreakEven = getStockBreakEven(selectedStock);
   const selectedStockNews = state.stockNews[selectedDef.id] ?? [];
@@ -342,8 +322,6 @@ export function PlayScreen({
   useEffect(() => {
     setIsEditingAvgCost(false);
     setAvgCostError(null);
-    setIsEditingShares(false);
-    setSharesError(null);
   }, [selectedDef.id]);
 
   useEffect(() => {
@@ -427,38 +405,6 @@ export function PlayScreen({
 
   const parsedAvgCostPreview = isEditingAvgCost ? parseAvgCostDraft(avgCostDraft) : NaN;
 
-  const parseSharesDraft = (raw: string): number => {
-    const cleaned = raw
-      .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
-      .replace(/[,株\s]/g, '');
-    return cleaned ? Number(cleaned) : NaN;
-  };
-
-  const handleOpenSharesEdit = () => {
-    setSharesDraft(String(selectedStock.shares));
-    setSharesError(null);
-    setIsEditingShares(true);
-  };
-
-  const handleCancelSharesEdit = () => {
-    setIsEditingShares(false);
-    setSharesError(null);
-  };
-
-  const handleSubmitSharesEdit = (e: FormEvent) => {
-    e.preventDefault();
-    const parsed = parseSharesDraft(sharesDraft);
-    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0 || parsed > 100_000_000) {
-      setSharesError('0〜100,000,000の整数を入力してください');
-      return;
-    }
-    onUpdateShares(selectedDef.id, parsed);
-    setIsEditingShares(false);
-    setSharesError(null);
-  };
-
-  const parsedSharesPreview = isEditingShares ? parseSharesDraft(sharesDraft) : NaN;
-
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (document.querySelector('[role="dialog"]')) return;
@@ -489,15 +435,18 @@ export function PlayScreen({
     <div className="min-h-screen bg-[#F5F2EB] text-[#1C1F22] flex flex-col">
       {/* Compact Game Top Bar */}
       <header className="w-full border-b border-[#E2DCD0] bg-white sticky top-0 z-20">
-        <div className="max-w-[1280px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
-          <button
-            type="button"
-            onClick={onReturnHome}
-            className="text-base sm:text-lg font-bold tracking-tight text-[#1C1F22] hover:text-[#185B43] transition-colors whitespace-nowrap shrink-0"
-            style={{ fontFamily: 'var(--font-display)' }}
-          >
-            カブクエスト
-          </button>
+        <div className="max-w-[1280px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3 sm:gap-4">
+          <div className="flex items-center gap-2 shrink-0 min-w-0">
+            <button
+              type="button"
+              onClick={onReturnHome}
+              className="text-base sm:text-lg font-bold tracking-tight text-[#1C1F22] hover:text-[#185B43] transition-colors whitespace-nowrap shrink-0"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              カブクエスト
+            </button>
+            <AreaLabel label="A：ヘッダーバー" />
+          </div>
 
           <nav className="flex items-center gap-4 text-xs sm:text-sm text-[#5A6068]">
             <button
@@ -611,6 +560,10 @@ export function PlayScreen({
                 : 'border-[#185B43]/35'
           }`}
         >
+          <div className="flex flex-wrap items-center gap-2">
+            <AreaLabel label="B：運用状況・資産エリア" />
+            <AreaLabel label="B-1：評価額・時刻・損切りライン" />
+          </div>
           {/* Row 1: Portfolio Valuation (left) + Clocks & Stop-Loss Line (right) */}
           <div className="flex flex-wrap items-start lg:items-center justify-between gap-4">
             <div className="space-y-0.5 min-w-0 tabular-nums">
@@ -721,6 +674,9 @@ export function PlayScreen({
 
           {/* Row 2: Stop-Loss Progress Bar */}
           <div className="space-y-1">
+            <div>
+              <AreaLabel label="B-2：損切り進捗バー" />
+            </div>
             <div className="w-full h-2 bg-[#ECE7DC] rounded-full overflow-hidden">
               <div
                 className={`h-full transition-transform duration-300 origin-left ${
@@ -813,6 +769,9 @@ export function PlayScreen({
 
           {/* Row 3: Secondary Stats, Realtime Price Controls & Action Feedback */}
           <div className="pt-2.5 border-t border-[#EEEAE0] space-y-2">
+            <div>
+              <AreaLabel label="B-3：価格更新・相場情報" />
+            </div>
             <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-xs text-[#5A6068] tabular-nums">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <span>
@@ -1015,6 +974,7 @@ export function PlayScreen({
           <section className="lg:col-span-7 space-y-3" aria-label="銘柄一覧">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
+                <AreaLabel label="D：銘柄カード一覧エリア" />
                 <h2 className="text-sm font-bold text-[#1C1F22]">銘柄カード（クリックで売買・詳細）</h2>
                 {stopLossFlaggedCount > 0 && (
                   <>
@@ -1104,8 +1064,6 @@ export function PlayScreen({
                 const s = state.stocks[def.id];
                 const isSelected = def.id === selectedDef.id;
                 const isUp = s.lastChangePct >= 0;
-                const matchedNews = state.stockNews[def.id] ?? [];
-                const cardNews = matchedNews.slice(0, 2);
                 const cardStopLoss = getStopLossInfo(s, stopLossPct, {
                   def,
                   benchmarks: state.marketBenchmarks,
@@ -1267,70 +1225,6 @@ export function PlayScreen({
                         この損切り株の代わりを抽出
                       </button>
                     )}
-
-                    {cardNews.length > 0 && (
-                      <div className="border-t border-[#E6E0D3] bg-[#FAF8F3] px-3.5 py-2.5 space-y-2">
-                        <div className="flex items-center justify-between text-[10px] text-[#5A6068]">
-                          <span className="inline-flex items-center gap-1 font-bold text-[#254E70]">
-                            <Newspaper className="w-3 h-3" />
-                            マッチしたニュース（{matchedNews.length}件）
-                          </span>
-                          {matchedNews.length > 2 && (
-                            <button
-                              type="button"
-                              onClick={() => setSelectedId(def.id)}
-                              className="text-[#254E70] hover:underline font-medium whitespace-nowrap"
-                            >
-                              他 {matchedNews.length - 2}件
-                            </button>
-                          )}
-                        </div>
-                        <ul className="space-y-1.5">
-                          {cardNews.map((item) => {
-                            const toneLabel =
-                              item.tone === 'bull'
-                                ? '追い風'
-                                : item.tone === 'bear'
-                                  ? '逆風'
-                                  : item.tone === 'theme'
-                                    ? '注目'
-                                    : '中立';
-                            const toneColor =
-                              item.tone === 'bull'
-                                ? 'text-[#185B43]'
-                                : item.tone === 'bear'
-                                  ? 'text-[#B84432]'
-                                  : 'text-[#8F681D]';
-                            return (
-                              <li key={item.id} className="space-y-0.5 text-[11px]">
-                                <div className="flex items-center gap-1 min-w-0 text-[10px] text-[#5A6068]">
-                                  <span className={`font-bold shrink-0 ${toneColor}`}>{toneLabel}</span>
-                                  <span aria-hidden="true" className="text-[#C6BEB0]">·</span>
-                                  <span className="truncate">{item.sourceTitle}</span>
-                                  <span aria-hidden="true" className="text-[#C6BEB0]">·</span>
-                                  <span className="shrink-0">{item.dateLabel}</span>
-                                </div>
-                                {item.sourceUrl ? (
-                                  <a
-                                    href={item.sourceUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="group flex items-start justify-between gap-1.5 text-[#1C1F22] hover:text-[#254E70] leading-snug"
-                                  >
-                                    <span className="line-clamp-2 font-medium">{item.title}</span>
-                                    <ExternalLink className="w-3 h-3 mt-0.5 text-[#5A6068] group-hover:text-[#254E70] shrink-0" />
-                                  </a>
-                                ) : (
-                                  <p className="text-[#1C1F22] font-medium leading-snug line-clamp-2">
-                                    {item.title}
-                                  </p>
-                                )}
-                              </li>
-                            );
-                          })}
-                        </ul>
-                      </div>
-                    )}
                   </article>
                 );
               })}
@@ -1339,6 +1233,9 @@ export function PlayScreen({
 
           {/* Right: Selected Stock Trade Workbench */}
           <aside className="lg:col-span-5 bg-white border border-[#E2DCD0] rounded-xl p-5 space-y-5">
+            <div className="flex items-center gap-2 -mt-1">
+              <AreaLabel label="E：選択銘柄・詳細エリア" />
+            </div>
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
                 <SectorEmblem sector={selectedDef.sector} color={selectedDef.accentHex} size={42} />
@@ -1402,14 +1299,17 @@ export function PlayScreen({
 
             {/* Explicit Break-Even Readout Box (Editable for both held & unheld, JP & US stocks) */}
             <div className="rounded-lg border border-[#E2DCD0] bg-[#FAF8F3] p-3.5 space-y-2 text-xs tabular-nums">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-bold text-[#1C1F22]">
-                  {selectedBreakEven
-                    ? selectedStock.shares > 0
-                      ? '損益分岐点（平均取得単価）'
-                      : '設定中の取得単価（未保有）'
-                    : '損益分岐点（平均取得単価）'}
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <AreaLabel label="E-1：損益分岐点・損切り目安" />
+                  <span className="font-bold text-[#1C1F22]">
+                    {selectedBreakEven
+                      ? selectedStock.shares > 0
+                        ? '損益分岐点（平均取得単価）'
+                        : '設定中の取得単価（未保有）'
+                      : '損益分岐点（平均取得単価）'}
+                  </span>
+                </div>
                 <div className="flex items-center gap-2 shrink-0">
                   {selectedBreakEven ? (
                     <span className="font-mono font-bold text-[#8F681D]">
@@ -1637,7 +1537,7 @@ export function PlayScreen({
                           <span className="font-mono font-semibold text-[#1C1F22]">
                             {formatYen(lotCost)}
                           </span>
-                          ）です。少額から買う場合は下の「1株（単元未満）」に切り替えられます。
+                          ）です。
                         </>
                       ) : (
                         <>
@@ -1652,328 +1552,54 @@ export function PlayScreen({
                   )}
                 </p>
               )}
+              {(canSell || projectedBreakEven !== null) && (
+                <div className="pt-2 border-t border-[#E2DCD0] space-y-1 text-[11px] text-right tabular-nums">
+                  {canSell && (
+                    <p className="font-medium text-[#1C1F22]">
+                      いま売却した場合の確定損益：
+                      <span
+                        className={`font-mono font-bold ml-1 ${
+                          projectedSellProfit >= 0 ? 'text-[#185B43]' : 'text-[#B84432]'
+                        }`}
+                      >
+                        {formatSignedYen(projectedSellProfit)}
+                      </span>
+                    </p>
+                  )}
+                  {projectedBreakEven !== null && (
+                    <p className="font-medium text-[#1C1F22]">
+                      買い増し後の新・損益分岐：
+                      <span className="font-mono text-[#8F681D] ml-1">
+                        {formatYen(selectedStock.avgCost)} → {formatYen(projectedBreakEven)}
+                      </span>
+                      <span
+                        className={`font-mono ml-1 ${
+                          projectedBreakEven < selectedStock.avgCost
+                            ? 'text-[#185B43]'
+                            : projectedBreakEven > selectedStock.avgCost
+                              ? 'text-[#B84432]'
+                              : 'text-[#5A6068]'
+                        }`}
+                      >
+                        ({formatSignedYen(projectedBreakEven - selectedStock.avgCost)})
+                      </span>
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
 
             <p className="text-xs text-[#4E545C] leading-relaxed">
               {formatSummaryToJa(selectedDef.roleSummary)}
             </p>
 
-            {/* Position Stats */}
-            <div className="py-3 border-y border-[#EEEAE0] space-y-2.5">
-              <div className="grid grid-cols-3 gap-3 text-xs tabular-nums">
-                <div>
-                  <p className="text-[#5A6068] mb-0.5 flex items-center gap-1">
-                    保有株数
-                    {!isEditingShares && (
-                      <button
-                        type="button"
-                        onClick={handleOpenSharesEdit}
-                        aria-label="保有株数を編集"
-                        className="text-[#254E70] hover:text-[#185B43] transition-colors"
-                      >
-                        <Pencil className="w-3 h-3" />
-                      </button>
-                    )}
-                  </p>
-                  <p className="font-mono font-bold text-[#1C1F22]">
-                    {selectedStock.shares.toLocaleString('ja-JP')} 株
-                    {isJpLot && selectedStock.shares > 0 && (
-                      <span className="block text-[10px] font-normal text-[#5A6068]">
-                        （{heldLots}単元）
-                      </span>
-                    )}
-                  </p>
-                </div>
-                <div>
-                  <p className="text-[#5A6068] mb-0.5 flex items-center gap-1">
-                    平均取得単価
-                    {!isEditingAvgCost && (
-                      <button
-                        type="button"
-                        onClick={handleOpenAvgCostEdit}
-                        aria-label="平均取得単価を編集"
-                        className="text-[#254E70] hover:text-[#185B43] transition-colors"
-                      >
-                        <Pencil className="w-3 h-3" />
-                      </button>
-                    )}
-                  </p>
-                  <p className="font-mono font-bold text-[#1C1F22]">
-                    {selectedStock.avgCost > 0 ? formatYen(selectedStock.avgCost) : '—'}
-                    {selectedAvgCostUsd !== null && (
-                      <span className="block text-[10px] font-normal text-[#5A6068]">
-                        ({formatUsd(selectedAvgCostUsd)})
-                      </span>
-                    )}
-                  </p>
-                </div>
-                <div>
-                  <p className="text-[#5A6068] mb-0.5">評価損益</p>
-                  <p
-                    className={`font-mono font-bold ${
-                      selectedStock.shares === 0
-                        ? 'text-[#5A6068]'
-                        : unrealized >= 0
-                          ? 'text-[#185B43]'
-                          : 'text-[#B84432]'
-                    }`}
-                  >
-                    {selectedStock.shares === 0 ? '—' : formatSignedYen(unrealized)}
-                  </p>
-                </div>
-              </div>
-
-              {isEditingShares && (
-                <form
-                  onSubmit={handleSubmitSharesEdit}
-                  className="space-y-2 pt-2.5 border-t border-[#E2DCD0]"
-                >
+            {state.tradeLog.length > 0 && (
+              <div className="pt-3 border-t border-[#EEEAE0] space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] text-[#5A6068]">
-                    <span>保有株数を直接編集（現金は増減しません）</span>
-                    {isJpStock && (
-                      <span className="font-mono">1単元 = 100株</span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <div className="relative flex-1">
-                      <input
-                        type="number"
-                        inputMode="numeric"
-                        step="1"
-                        min="0"
-                        max="100000000"
-                        autoFocus
-                        value={sharesDraft}
-                        onChange={(e) => {
-                          setSharesDraft(e.target.value);
-                          if (sharesError) setSharesError(null);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Escape') {
-                            e.preventDefault();
-                            handleCancelSharesEdit();
-                          }
-                        }}
-                        aria-label="新しい保有株数"
-                        className="w-full py-1.5 pl-2.5 pr-9 text-xs font-mono font-bold bg-white border border-[#185B43] rounded-md text-[#1C1F22] focus:outline-none focus:ring-1 focus:ring-[#185B43]/40"
-                      />
-                      <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-[#5A6068]">
-                        株
-                      </span>
+                    <div className="flex items-center gap-2">
+                      <AreaLabel label="E-4：売買ログ" />
+                      <span className="font-bold text-[#1C1F22]">直近の売買ログ</span>
                     </div>
-                    <button
-                      type="submit"
-                      className="inline-flex items-center gap-1 px-3 py-1.5 text-[11px] font-bold text-white bg-[#185B43] hover:bg-[#124835] rounded-md transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      保存
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleCancelSharesEdit}
-                      aria-label="保有株数の編集をキャンセル"
-                      className="inline-flex items-center justify-center p-1.5 text-[#5A6068] hover:text-[#1C1F22] border border-[#D4CEC0] hover:border-[#1C1F22] rounded-md transition-colors shrink-0"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  <div className="flex items-center justify-between gap-2 text-[11px]">
-                    {Number.isFinite(parsedSharesPreview) &&
-                    Number.isInteger(parsedSharesPreview) &&
-                    parsedSharesPreview > 0 ? (
-                      <p className="font-mono text-[#5A6068]">
-                        取得総額（この銘柄）：
-                        {formatYen(
-                          parsedSharesPreview *
-                            (selectedStock.avgCost > 0 ? selectedStock.avgCost : selectedStock.price)
-                        )}
-                      </p>
-                    ) : (
-                      <span />
-                    )}
-                    {selectedStock.shares > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onUpdateShares(selectedDef.id, 0);
-                          setIsEditingShares(false);
-                          setSharesError(null);
-                        }}
-                        className="text-[#5A6068] hover:text-[#B84432] underline whitespace-nowrap"
-                      >
-                        0株にする
-                      </button>
-                    )}
-                  </div>
-                  {sharesError && (
-                    <p role="alert" className="text-[11px] text-[#B84432] font-medium">
-                      {sharesError}
-                    </p>
-                  )}
-                </form>
-              )}
-            </div>
-
-            {/* Trade Quantity Selector */}
-            <div>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#5A6068] mb-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span>
-                    取引株数（{isJpStock ? (isJpLot ? '100株単位' : '1株単位') : '1株単位'} ·{' '}
-                    {state.stockDefinitions.length > 1
-                      ? `1〜${Math.min(9, state.stockDefinitions.length)}`
-                      : '1'}
-                    {' / B買 / S売'}）
-                  </span>
-                  {isJpStock && (
-                    <div
-                      className="inline-flex p-0.5 bg-[#ECE7DC] rounded-md"
-                      role="group"
-                      aria-label="日本株の売買単位"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => setJpOddLot(false)}
-                        className={`px-2 py-0.5 text-[10px] font-bold rounded transition-colors whitespace-nowrap ${
-                          !jpOddLot
-                            ? 'bg-white text-[#1C1F22] shadow-sm'
-                            : 'text-[#5A6068] hover:text-[#1C1F22]'
-                        }`}
-                      >
-                        100株
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setJpOddLot(true)}
-                        className={`px-2 py-0.5 text-[10px] font-bold rounded transition-colors whitespace-nowrap ${
-                          jpOddLot
-                            ? 'bg-white text-[#185B43] shadow-sm'
-                            : 'text-[#5A6068] hover:text-[#1C1F22]'
-                        }`}
-                      >
-                        1株（単元未満）
-                      </button>
-                    </div>
-                  )}
-                </div>
-                <span className="font-mono tabular-nums shrink-0">
-                  保有: {selectedStock.shares.toLocaleString('ja-JP')}株
-                  {isJpLot && selectedStock.shares > 0 ? `（${heldLots}単元）` : ''}
-                </span>
-              </div>
-              <div className="grid grid-cols-5 gap-1 p-1 bg-[#F2EEE5] rounded-lg mb-3">
-                {QTY_OPTIONS.map((q) => {
-                  const optionShares = q * lotSize;
-                  return (
-                    <button
-                      key={q}
-                      type="button"
-                      onClick={() => setQtyMode(q)}
-                      className={`py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap tabular-nums ${
-                        qtyMode === q
-                          ? 'bg-white text-[#1C1F22] shadow-sm font-bold'
-                          : 'text-[#5A6068] hover:text-[#1C1F22]'
-                      }`}
-                    >
-                      {optionShares.toLocaleString('ja-JP')}株
-                    </button>
-                  );
-                })}
-                <button
-                  type="button"
-                  onClick={() => setQtyMode('half')}
-                  className={`py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    qtyMode === 'half'
-                      ? 'bg-white text-[#1C1F22] shadow-sm font-bold'
-                      : 'text-[#5A6068] hover:text-[#1C1F22]'
-                  }`}
-                >
-                  50%
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setQtyMode('max')}
-                  className={`py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    qtyMode === 'max'
-                      ? 'bg-white text-[#1C1F22] shadow-sm font-bold'
-                      : 'text-[#5A6068] hover:text-[#1C1F22]'
-                  }`}
-                >
-                  最大
-                </button>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  disabled={!canBuy}
-                  onClick={() => onBuy(selectedDef.id, buyShares)}
-                  className="py-3 px-4 rounded-lg text-sm font-bold text-white bg-[#185B43] hover:bg-[#124835] disabled:bg-[#CFC8B8] disabled:text-[#6E6A61] disabled:cursor-not-allowed transition-colors tabular-nums"
-                >
-                  {canBuy
-                    ? `${buyShares.toLocaleString('ja-JP')}株 購入 (B)`
-                    : '購入（株数を選択）'}
-                </button>
-                <button
-                  type="button"
-                  disabled={!canSell}
-                  onClick={() => onSell(selectedDef.id, sellShares)}
-                  className="py-3 px-4 rounded-lg text-sm font-bold text-white bg-[#B84432] hover:bg-[#9A3727] disabled:bg-[#CFC8B8] disabled:text-[#6E6A61] disabled:cursor-not-allowed transition-colors tabular-nums"
-                >
-                  {canSell
-                    ? `${sellShares.toLocaleString('ja-JP')}株 売却 (S)`
-                    : '売却（保有なし）'}
-                </button>
-              </div>
-              <div className="mt-2 space-y-1 text-[11px] text-[#5A6068] text-center tabular-nums">
-                {canBuy ? (
-                  <p>
-                    購入金額：{formatYen(requiredBuyCost)}
-                    {isJpLot ? `（${buyShares / lotSize}単元）` : ''} · 攻撃 {selectedDef.starAttack}/5 · 防御{' '}
-                    {selectedDef.starDefense}/5
-                  </p>
-                ) : (
-                  <p className="text-[#5A6068]">
-                    購入時は株数ボタン（1 / 5 / 10）を選択してください（50%・最大は保有株の売却用）
-                  </p>
-                )}
-                {canSell && (
-                  <p className="font-medium text-[#1C1F22]">
-                    いま売却した場合の確定損益：
-                    <span
-                      className={`font-mono font-bold ml-1 ${
-                        projectedSellProfit >= 0 ? 'text-[#185B43]' : 'text-[#B84432]'
-                      }`}
-                    >
-                      {formatSignedYen(projectedSellProfit)}
-                    </span>
-                  </p>
-                )}
-                {projectedBreakEven !== null && (
-                  <p className="font-medium text-[#1C1F22]">
-                    買い増し後の新・損益分岐：
-                    <span className="font-mono text-[#8F681D] ml-1">
-                      {formatYen(selectedStock.avgCost)} → {formatYen(projectedBreakEven)}
-                    </span>
-                    <span
-                      className={`font-mono ml-1 ${
-                        projectedBreakEven < selectedStock.avgCost
-                          ? 'text-[#185B43]'
-                          : projectedBreakEven > selectedStock.avgCost
-                            ? 'text-[#B84432]'
-                            : 'text-[#5A6068]'
-                      }`}
-                    >
-                      ({formatSignedYen(projectedBreakEven - selectedStock.avgCost)})
-                    </span>
-                  </p>
-                )}
-              </div>
-
-              {state.tradeLog.length > 0 && (
-                <div className="mt-3 pt-3 border-t border-[#EEEAE0] space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px] text-[#5A6068]">
-                    <span className="font-bold text-[#1C1F22]">直近の売買ログ</span>
                     <span className="font-mono tabular-nums">累計 {state.tradeCount}回</span>
                   </div>
                   <ul className="space-y-1 text-[11px] tabular-nums">
@@ -2011,17 +1637,19 @@ export function PlayScreen({
                       </li>
                     ))}
                   </ul>
-                </div>
-              )}
-            </div>
+              </div>
+            )}
 
             {/* Matched External News Links for Selected Stock */}
             <div className="pt-4 border-t border-[#EEEAE0] space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-bold text-[#1C1F22] flex items-center gap-1.5">
-                  <Newspaper className="w-3.5 h-3.5 text-[#254E70]" />
-                  関連ニュース（{selectedDef.name}）
-                </h3>
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <AreaLabel label="E-5：関連ニュース" />
+                  <h3 className="text-xs font-bold text-[#1C1F22] flex items-center gap-1.5">
+                    <Newspaper className="w-3.5 h-3.5 text-[#254E70]" />
+                    関連ニュース（{selectedDef.name}）
+                  </h3>
+                </div>
                 <button
                   type="button"
                   disabled={realNewsLoading}

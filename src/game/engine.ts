@@ -4,7 +4,6 @@ import {
   REALTIME_EVENT_TICKS,
   STOCK_DEFINITIONS,
   TARGET_MULTIPLIER,
-  formatElapsedPeriod,
   getLotSize,
 } from './data';
 import {
@@ -335,10 +334,6 @@ export function saveGameStateWithResult(state: GameState): SaveGameOutcome {
   }
 
   return { snapshot: null, result: write };
-}
-
-export function saveGameState(state: GameState): SavedGameSnapshot | null {
-  return saveGameStateWithResult(state).snapshot;
 }
 
 export function loadSavedGameStateWithStatus(): LoadGameOutcome {
@@ -689,13 +684,28 @@ export function createInitialGameState(
   const stocks: Record<string, StockState> = {};
 
   for (const def of roster) {
+    const initShares =
+      typeof def.defaultShares === 'number' && Number.isInteger(def.defaultShares) && def.defaultShares > 0
+        ? def.defaultShares
+        : 0;
+    const initAvgCost =
+      typeof def.defaultAvgCost === 'number' && Number.isFinite(def.defaultAvgCost) && def.defaultAvgCost > 0
+        ? Math.round(def.defaultAvgCost * 100) / 100
+        : initShares > 0
+          ? def.basePrice
+          : 0;
+    const initAvgCostUsd =
+      typeof def.defaultAvgCostUsd === 'number' && Number.isFinite(def.defaultAvgCostUsd) && def.defaultAvgCostUsd > 0
+        ? Math.round(def.defaultAvgCostUsd * 100) / 100
+        : undefined;
     stocks[def.id] = {
       id: def.id,
       price: def.basePrice,
       prevPrice: def.basePrice,
       history: [def.basePrice],
-      shares: 0,
-      avgCost: 0,
+      shares: initShares,
+      avgCost: initAvgCost,
+      avgCostUsd: initAvgCostUsd,
       lastChangePct: 0,
     };
   }
@@ -760,13 +770,28 @@ export function applyRosterUpdate(
       nextStocks[def.id] = existing;
     } else {
       addedCount++;
+      const initShares =
+        typeof def.defaultShares === 'number' && Number.isInteger(def.defaultShares) && def.defaultShares > 0
+          ? def.defaultShares
+          : 0;
+      const initAvgCost =
+        typeof def.defaultAvgCost === 'number' && Number.isFinite(def.defaultAvgCost) && def.defaultAvgCost > 0
+          ? Math.round(def.defaultAvgCost * 100) / 100
+          : initShares > 0
+            ? def.basePrice
+            : 0;
+      const initAvgCostUsd =
+        typeof def.defaultAvgCostUsd === 'number' && Number.isFinite(def.defaultAvgCostUsd) && def.defaultAvgCostUsd > 0
+          ? Math.round(def.defaultAvgCostUsd * 100) / 100
+          : undefined;
       nextStocks[def.id] = {
         id: def.id,
         price: def.basePrice,
         prevPrice: def.basePrice,
         history: [def.basePrice],
-        shares: 0,
-        avgCost: 0,
+        shares: initShares,
+        avgCost: initAvgCost,
+        avgCostUsd: initAvgCostUsd,
         lastChangePct: 0,
       };
     }
@@ -798,86 +823,6 @@ export function applyRosterUpdate(
     stocks: nextStocks,
     stockNews: nextStockNews,
     toastMessage: `投資先を更新しました（${nextRoster.length}銘柄 · 適用済み銘柄の内容は保持）`,
-  };
-}
-
-export function replaceStockInRoster(
-  state: GameState,
-  oldStockId: string,
-  newDef: StockDefinition,
-  options?: { sellHeldShares?: boolean }
-): GameState {
-  const oldDef = state.stockDefinitions.find((d) => d.id === oldStockId);
-  const oldStock = state.stocks[oldStockId];
-  if (!oldDef || !oldStock || oldDef.id === newDef.id) return state;
-
-  // Avoid creating duplicate entries if newDef is already active
-  const alreadyActive = state.stockDefinitions.some((d) => d.id === newDef.id);
-  const nextDefinitions = alreadyActive
-    ? state.stockDefinitions.filter((d) => d.id !== oldStockId)
-    : state.stockDefinitions.map((d) => (d.id === oldStockId ? newDef : d));
-
-  let nextCash = state.cash;
-  let nextTradeCount = state.tradeCount;
-  let nextTotalRealizedProfit = state.totalRealizedProfit;
-  let nextBestSingleTradeProfit = state.bestSingleTradeProfit;
-  let nextTradeLog = state.tradeLog;
-  let soldSummary = '';
-
-  if (options?.sellHeldShares && oldStock.shares > 0) {
-    const proceeds = oldStock.price * oldStock.shares;
-    const realizedProfit = (oldStock.price - oldStock.avgCost) * oldStock.shares;
-    nextCash += proceeds;
-    nextTradeCount += 1;
-    nextTotalRealizedProfit += realizedProfit;
-    nextBestSingleTradeProfit = Math.max(nextBestSingleTradeProfit, realizedProfit);
-    nextTradeLog = [
-      {
-        turn: state.mode === 'realtime' ? state.tickCount + 1 : state.turn,
-        stockId: oldStockId,
-        stockName: oldDef.name,
-        action: 'sell' as const,
-        shares: oldStock.shares,
-        price: oldStock.price,
-        realizedProfit,
-      },
-      ...state.tradeLog,
-    ].slice(0, 30);
-    soldSummary = `（${oldStock.shares.toLocaleString('ja-JP')}株売却 · 確定損益 ${formatSignedYen(realizedProfit)}）`;
-  }
-
-  const nextStocks: Record<string, StockState> = {};
-  const nextStockNews: GameState['stockNews'] = {};
-  for (const def of nextDefinitions) {
-    if (state.stocks[def.id]) {
-      nextStocks[def.id] = state.stocks[def.id];
-    } else {
-      nextStocks[def.id] = {
-        id: def.id,
-        price: def.basePrice,
-        prevPrice: def.basePrice,
-        history: [def.basePrice],
-        shares: 0,
-        avgCost: 0,
-        lastChangePct: 0,
-      };
-    }
-    if (state.stockNews[def.id]) {
-      nextStockNews[def.id] = state.stockNews[def.id];
-    }
-  }
-
-  return {
-    ...state,
-    cash: nextCash,
-    tradeCount: nextTradeCount,
-    totalRealizedProfit: nextTotalRealizedProfit,
-    bestSingleTradeProfit: nextBestSingleTradeProfit,
-    tradeLog: nextTradeLog,
-    stockDefinitions: nextDefinitions,
-    stocks: nextStocks,
-    stockNews: nextStockNews,
-    toastMessage: `「${oldDef.name}」を「${newDef.name}」に入れ替えました${soldSummary}`,
   };
 }
 
@@ -1094,49 +1039,6 @@ export function updateStockAvgCost(
         ...stock,
         avgCost: normalizedCost,
         avgCostUsd: normalizedUsd,
-      },
-    },
-    toastMessage,
-  };
-}
-
-export function updateStockShares(
-  state: GameState,
-  stockId: string,
-  newShares: number
-): GameState {
-  const stock = state.stocks[stockId];
-  const def = state.stockDefinitions.find((d) => d.id === stockId);
-  if (!stock || !def) return state;
-
-  if (!Number.isFinite(newShares) || !Number.isInteger(newShares) || newShares < 0 || newShares > 100_000_000) {
-    return state;
-  }
-
-  if (newShares === stock.shares) return state;
-
-  const shouldInitAvgCost = newShares > 0 && stock.avgCost <= 0;
-  const nextAvgCost = shouldInitAvgCost ? stock.price : stock.avgCost;
-  const nextAvgCostUsd = shouldInitAvgCost
-    ? stock.nativeCurrency === 'USD' && stock.nativePrice && stock.nativePrice > 0
-      ? stock.nativePrice
-      : undefined
-    : stock.avgCostUsd;
-
-  const toastMessage =
-    newShares === 0
-      ? `${def.name} の保有株数を 0 株にしました`
-      : `${def.name} の保有株数を ${newShares.toLocaleString('ja-JP')} 株に${stock.shares > 0 ? '変更' : '設定'}しました`;
-
-  return {
-    ...state,
-    stocks: {
-      ...state.stocks,
-      [stockId]: {
-        ...stock,
-        shares: newShares,
-        avgCost: nextAvgCost,
-        avgCostUsd: nextAvgCostUsd,
       },
     },
     toastMessage,

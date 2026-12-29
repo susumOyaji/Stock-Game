@@ -382,32 +382,6 @@ export function buildStockFallbackQueries(stock: StockMatchTarget): string[] {
   return queries.slice(0, 3);
 }
 
-export function matchStocksInText(
-  text: string,
-  stocks: StockMatchTarget[]
-): { ids: string[]; names: string[] } {
-  const lower = text.toLowerCase();
-  const ids: string[] = [];
-  const names: string[] = [];
-
-  for (const s of stocks) {
-    const cleanName = s.name.replace(/[（(].*?[）)]/g, '').trim();
-    const aliases = STOCK_ALIAS_MAP[s.id] ?? [cleanName, s.name].filter(Boolean);
-    const tickerTerm = /^[A-Za-z]{2,5}$/.test(s.ticker.trim()) ? s.ticker.trim() : '';
-
-    const matched =
-      aliases.some((alias) => alias.length >= 2 && lower.includes(alias.toLowerCase())) ||
-      (tickerTerm ? new RegExp(`\\b${tickerTerm}\\b`, 'i').test(text) : false);
-
-    if (matched) {
-      ids.push(s.id);
-      names.push(s.name);
-    }
-  }
-
-  return { ids, names };
-}
-
 export interface AnalyzeHeadlineInput {
   id: string;
   title: string;
