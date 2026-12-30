@@ -398,9 +398,25 @@ export const STOCK_CATALOG: StockDefinition[] = [
     starDefense: 5,
     isSafeHaven: true,
   },
+  {
+    id: 'jxmetals',
+    ticker: '5016',
+    name: 'JX金属',
+    marketLabel: '日本株',
+    sector: 'energy',
+    sectorLabel: '非鉄金属・半導体材料',
+    roleTitle: '資源テック',
+    roleSummary: '銅やレアメタル開発に加え、半導体向け先端素材も手掛ける東証プライム銘柄。',
+    basePrice: 820,
+    volatility: 0.13,
+    trendBias: 0.015,
+    accentHex: '#8E622B',
+    starAttack: 4,
+    starDefense: 2,
+  },
 ];
 
-export const DEFAULT_ROSTER_IDS = ['toyota', 'sony', 'smfg', 'nvda', 'orukan', 'takeda'];
+export const DEFAULT_ROSTER_IDS = ['toyota', 'sony', 'smfg', 'nvda', 'orukan', 'takeda', 'jxmetals'];
 
 export const STOCK_DEFINITIONS: StockDefinition[] = DEFAULT_ROSTER_IDS.map(
   (id) => STOCK_CATALOG.find((s) => s.id === id)!
@@ -415,8 +431,8 @@ export const INVESTOR_PRESETS: Array<{
   {
     id: 'balanced',
     label: '王道バランス（日米＋全世界）',
-    description: '日本主力・米国AI・オルカン・製薬を揃えた標準構成',
-    stockIds: ['toyota', 'sony', 'smfg', 'nvda', 'orukan', 'takeda'],
+    description: '日本主力・米国AI・オルカン・製薬・非鉄金属を揃えた標準構成',
+    stockIds: ['toyota', 'sony', 'smfg', 'nvda', 'orukan', 'takeda', 'jxmetals'],
   },
   {
     id: 'jp_large',
@@ -434,6 +450,7 @@ export const INVESTOR_PRESETS: Array<{
 
 export const CUSTOM_STOCKS_STORAGE_KEY = 'kabu_quest_custom_stocks_v1';
 export const SELECTED_ROSTER_STORAGE_KEY = 'kabu_quest_selected_roster_v1';
+const ROSTER_DEFAULTS_MIGRATION_KEY = 'kabu_quest_roster_defaults_v2';
 export const STOCK_OVERRIDES_STORAGE_KEY = 'kabu_quest_stock_overrides_v1';
 export const HIDDEN_CATALOG_STORAGE_KEY = 'kabu_quest_hidden_catalog_v1';
 
@@ -506,14 +523,31 @@ export function saveStockOverrides(overrides: Record<string, StockDefinition>): 
 
 export function loadSelectedRosterIds(): string[] {
   const read = safeGetItem(SELECTED_ROSTER_STORAGE_KEY);
-  if (!read.ok || !read.value) return DEFAULT_ROSTER_IDS;
+  const migrated = safeGetItem(ROSTER_DEFAULTS_MIGRATION_KEY);
+  const needsDefaultJx = !migrated.ok || migrated.value !== '1';
+
+  if (!read.ok || !read.value) {
+    if (needsDefaultJx) safeSetItem(ROSTER_DEFAULTS_MIGRATION_KEY, '1');
+    return DEFAULT_ROSTER_IDS;
+  }
   try {
     const parsed = JSON.parse(read.value);
     if (Array.isArray(parsed) && parsed.length >= 1 && parsed.every((id) => typeof id === 'string')) {
-      return Array.from(new Set(parsed));
+      const uniqueIds = Array.from(new Set(parsed));
+      if (needsDefaultJx) {
+        const hiddenIds = loadHiddenCatalogIds();
+        if (!hiddenIds.includes('jxmetals') && !uniqueIds.includes('jxmetals')) {
+          uniqueIds.push('jxmetals');
+          saveSelectedRosterIds(uniqueIds);
+        }
+        safeSetItem(ROSTER_DEFAULTS_MIGRATION_KEY, '1');
+      }
+      return uniqueIds;
     }
+    if (needsDefaultJx) safeSetItem(ROSTER_DEFAULTS_MIGRATION_KEY, '1');
     return DEFAULT_ROSTER_IDS;
   } catch {
+    if (needsDefaultJx) safeSetItem(ROSTER_DEFAULTS_MIGRATION_KEY, '1');
     return DEFAULT_ROSTER_IDS;
   }
 }

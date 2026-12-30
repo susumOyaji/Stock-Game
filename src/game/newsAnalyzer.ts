@@ -139,6 +139,7 @@ const STOCK_QUERY_MAP: Record<string, string> = {
   jreast: 'JR東日本 株',
   ko: 'コカ・コーラ 決算 OR 株価',
   gold: '金価格 OR ゴールド相場',
+  jxmetals: 'JX金属 OR 5016 株',
 };
 
 const STOCK_ALIAS_MAP: Record<string, string[]> = {
@@ -156,6 +157,7 @@ const STOCK_ALIAS_MAP: Record<string, string[]> = {
   jreast: ['JR東日本', '東日本旅客鉄道'],
   ko: ['コカ・コーラ', 'コカコーラ', 'Coca-Cola'],
   gold: ['純金', '金価格', '金先物', 'ゴールド'],
+  jxmetals: ['JX金属', 'ＪＸ金属', 'JXアドバンストメタルズ'],
 };
 
 const TICKER_ALIAS_MAP: Record<string, string[]> = {
