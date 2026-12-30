@@ -34,8 +34,6 @@ interface MarketSentimentChartProps {
   marketDropThresholdPct: number;
   onChangeMarketDropThresholdPct?: (pct: number) => void;
   priceFeedMode: 'yahoo' | 'sim';
-  compact?: boolean;
-  standalone?: boolean;
 }
 
 const LINE_PALETTE = ['#254E70', '#7A3B5C', '#1E5B52', '#8E622B', '#4C4A52', '#5B4B8A'];
@@ -150,8 +148,6 @@ export function MarketSentimentChart({
   marketDropThresholdPct,
   onChangeMarketDropThresholdPct,
   priceFeedMode,
-  compact = false,
-  standalone = false,
 }: MarketSentimentChartProps) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [activeAxisStockId, setActiveAxisStockId] = useState<string>('');
@@ -305,11 +301,11 @@ export function MarketSentimentChart({
   const hasOverlays = overlaySeries.length > 0;
 
   const width = 820;
-  const height = compact ? 152 : 216;
+  const height = 216;
   const padLeft = 48;
   const padRight = hasOverlays ? 68 : 16;
-  const padTop = compact ? 16 : 20;
-  const padBottom = compact ? 22 : 26;
+  const padTop = 20;
+  const padBottom = 26;
   const plotW = width - padLeft - padRight;
   const plotH = height - padTop - padBottom;
 
@@ -379,17 +375,7 @@ export function MarketSentimentChart({
     : [];
 
   return (
-    <div
-      className={
-        standalone
-          ? compact
-            ? 'space-y-1.5'
-            : 'space-y-2.5'
-          : compact
-            ? 'pt-2 border-t border-[#EEEAE0] space-y-1.5'
-            : 'pt-3 border-t border-[#EEEAE0] space-y-2.5'
-      }
-    >
+    <div className="pt-3 border-t border-[#EEEAE0] space-y-2.5">
       {/* Header row */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
@@ -842,9 +828,7 @@ export function MarketSentimentChart({
             ))}
           </svg>
 
-          <div
-            className={`${compact ? 'mt-1' : 'mt-1.5'} flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#6B717A]`}
-          >
+          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#6B717A]">
             <span>
               {isLegacyIntraday
                 ? '※ 旧形式（時刻）のデータです。「今すぐ更新」で日足データに切り替わります。'

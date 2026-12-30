@@ -152,32 +152,6 @@ function getDisplayAvgCostUsd(
   return Number.isFinite(converted) && converted > 0 ? converted : null;
 }
 
-const TALL_DESKTOP_QUERY = '(min-width: 1024px) and (min-height: 820px)';
-
-function useIsTallDesktop(): boolean {
-  const [isTallDesktop, setIsTallDesktop] = useState<boolean>(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-      return false;
-    }
-    return window.matchMedia(TALL_DESKTOP_QUERY).matches;
-  });
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const mql = window.matchMedia(TALL_DESKTOP_QUERY);
-    const onChange = (e: MediaQueryListEvent) => setIsTallDesktop(e.matches);
-    setIsTallDesktop(mql.matches);
-    if (typeof mql.addEventListener === 'function') {
-      mql.addEventListener('change', onChange);
-      return () => mql.removeEventListener('change', onChange);
-    }
-    mql.addListener(onChange);
-    return () => mql.removeListener(onChange);
-  }, []);
-
-  return isTallDesktop;
-}
-
 export function PlayScreen({
   state,
   onBuy,
@@ -212,7 +186,6 @@ export function PlayScreen({
   const [avgCostDraft, setAvgCostDraft] = useState('');
   const [avgCostCurrency, setAvgCostCurrency] = useState<'JPY' | 'USD'>('JPY');
   const [avgCostError, setAvgCostError] = useState<string | null>(null);
-  const isTallDesktop = useIsTallDesktop();
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowClock(new Date()), 1000);
@@ -805,219 +778,179 @@ export function PlayScreen({
           )}
         </section>
 
-        {/* Featured Market Info (B-3) & Sentiment Chart (C) */}
-        {(() => {
-          const b3HeaderAndStatus = (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-xs text-[#5A6068] tabular-nums">
-                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                  <AreaLabel label="B-3：価格更新・相場情報" />
-                  <span>
-                    売買 <span className="font-mono font-bold text-[#1C1F22]">{state.tradeCount}</span> 回
+        {/* Featured Market Info & Sentiment Chart Card (Always Visible & Sticky) */}
+        <section
+          aria-label="価格更新・相場情報・地合いグラフ"
+          className="sticky top-14 z-10 bg-white border border-[#254E70]/30 rounded-xl p-3.5 sm:p-4 space-y-2.5 shadow-sm"
+        >
+          {/* B-3: Secondary Stats & Realtime Price Controls */}
+          <div className="space-y-2">
+            <div>
+              <AreaLabel label="B-3：価格更新・相場情報" />
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-xs text-[#5A6068] tabular-nums">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>
+                  売買 <span className="font-mono font-bold text-[#1C1F22]">{state.tradeCount}</span> 回
+                </span>
+                <span className="text-[#D4CEC0]">·</span>
+                <span>
+                  分散防御{' '}
+                  <span
+                    className={`font-bold ${
+                      diversificationActive ? 'text-[#185B43]' : 'text-[#1C1F22]'
+                    }`}
+                  >
+                    {diversificationActive ? '発動中（-22%軽減）' : `${heldSectors}/3 業種`}
                   </span>
-                  <span className="text-[#D4CEC0]">·</span>
-                  <span>
-                    分散防御{' '}
-                    <span
-                      className={`font-bold ${
-                        diversificationActive ? 'text-[#185B43]' : 'text-[#1C1F22]'
-                      }`}
-                    >
-                      {diversificationActive ? '発動中（-22%軽減）' : `${heldSectors}/3 業種`}
-                    </span>
-                  </span>
-                </div>
-
-                {isRealtime && (
-                  <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 text-xs">
-                    <label
-                      htmlFor="price-feed-select"
-                      className="text-[#5A6068] font-medium whitespace-nowrap"
-                    >
-                      現在価格：
-                    </label>
-                    <select
-                      id="price-feed-select"
-                      value={`${state.priceFeedMode}_${state.priceFetchIntervalSec}`}
-                      onChange={(e) => {
-                        const opt = PRICE_INTERVAL_OPTIONS.find((o) => o.value === e.target.value);
-                        if (opt) onChangePriceFeed(opt.mode, opt.intervalSec);
-                      }}
-                      className="px-2 py-1 sm:px-2.5 sm:py-1.5 text-xs font-bold bg-[#FAF8F3] border border-[#D4CEC0] rounded-lg text-[#1C1F22] focus:outline-none focus:border-[#185B43]"
-                    >
-                      {PRICE_INTERVAL_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-
-                    {state.priceFeedMode === 'yahoo' && (
-                      <button
-                        type="button"
-                        disabled={livePricesLoading}
-                        onClick={onFetchLivePrices}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 sm:gap-1.5 sm:px-3 sm:py-1.5 text-xs font-bold border border-[#254E70]/35 text-[#254E70] hover:border-[#254E70] hover:bg-[#254E70]/[0.06] disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                      >
-                        {livePricesLoading ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <RefreshCw className="w-3.5 h-3.5" />
-                        )}
-                        {livePricesLoading ? '取得中...' : '今すぐ更新'}
-                      </button>
-                    )}
-                  </div>
-                )}
+                </span>
               </div>
 
               {isRealtime && (
-                state.priceFeedMode === 'yahoo' ? (
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] sm:text-xs text-[#5A6068] tabular-nums">
-                    <span className="font-bold text-[#254E70]">
-                      Yahoo!ファイナンス Japan 実値取得
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <label
+                    htmlFor="price-feed-select"
+                    className="text-[#5A6068] font-medium whitespace-nowrap"
+                  >
+                    現在価格：
+                  </label>
+                  <select
+                    id="price-feed-select"
+                    value={`${state.priceFeedMode}_${state.priceFetchIntervalSec}`}
+                    onChange={(e) => {
+                      const opt = PRICE_INTERVAL_OPTIONS.find((o) => o.value === e.target.value);
+                      if (opt) onChangePriceFeed(opt.mode, opt.intervalSec);
+                    }}
+                    className="px-2.5 py-1.5 text-xs font-bold bg-[#FAF8F3] border border-[#D4CEC0] rounded-lg text-[#1C1F22] focus:outline-none focus:border-[#185B43]"
+                  >
+                    {PRICE_INTERVAL_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  {state.priceFeedMode === 'yahoo' && (
+                    <button
+                      type="button"
+                      disabled={livePricesLoading}
+                      onClick={onFetchLivePrices}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold border border-[#254E70]/35 text-[#254E70] hover:border-[#254E70] hover:bg-[#254E70]/[0.06] disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {livePricesLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      {livePricesLoading ? '取得中...' : '今すぐ更新'}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {isRealtime && (
+              state.priceFeedMode === 'yahoo' ? (
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[#5A6068] tabular-nums">
+                  <span className="font-bold text-[#254E70]">
+                    Yahoo!ファイナンス Japan 実値取得
+                  </span>
+                  {state.lastPricesFetchedAt && (
+                    <span>
+                      最終取得{' '}
+                      <span className="font-mono font-semibold text-[#1C1F22]">
+                        {new Date(state.lastPricesFetchedAt).toLocaleTimeString('ja-JP', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                        })}
+                      </span>
                     </span>
-                    {state.lastPricesFetchedAt && (
-                      <span>
-                        最終取得{' '}
-                        <span className="font-mono font-semibold text-[#1C1F22]">
-                          {new Date(state.lastPricesFetchedAt).toLocaleTimeString('ja-JP', {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                            second: '2-digit',
-                          })}
-                        </span>
+                  )}
+                  {state.priceFetchIntervalSec > 0 && (
+                    <span>
+                      · 次回自動取得あと{' '}
+                      <span className="font-mono font-semibold text-[#1C1F22]">
+                        {nextPriceFetchInSec}秒
                       </span>
-                    )}
-                    {state.priceFetchIntervalSec > 0 && (
-                      <span>
-                        · 次回あと{' '}
-                        <span className="font-mono font-semibold text-[#1C1F22]">
-                          {nextPriceFetchInSec}秒
-                        </span>
+                    </span>
+                  )}
+                  {state.usdJpyRate !== null && (
+                    <span>
+                      · 1ドル ={' '}
+                      <span className="font-mono font-semibold text-[#1C1F22]">
+                        {state.usdJpyRate.toFixed(2)}円
                       </span>
-                    )}
-                    {state.usdJpyRate !== null && (
-                      <span>
-                        · 1ドル ={' '}
-                        <span className="font-mono font-semibold text-[#1C1F22]">
-                          {state.usdJpyRate.toFixed(2)}円
-                        </span>
+                    </span>
+                  )}
+                  {isFiniteNumber(state.marketBenchmarks?.nikkei?.changePct) && (
+                    <span>
+                      · 日経平均{' '}
+                      <span
+                        className={`font-mono font-semibold ${
+                          marketDropThresholdPct > 0 &&
+                          state.marketBenchmarks!.nikkei!.changePct * 100 <= -marketDropThresholdPct
+                            ? 'text-[#8F681D] font-bold'
+                            : state.marketBenchmarks!.nikkei!.changePct >= 0
+                              ? 'text-[#185B43]'
+                              : 'text-[#B84432]'
+                        }`}
+                      >
+                        {(state.marketBenchmarks!.nikkei!.changePct * 100).toFixed(2).replace(/^(?!-)/, '+')}%
                       </span>
-                    )}
-                    {isFiniteNumber(state.marketBenchmarks?.nikkei?.changePct) && (
-                      <span>
-                        · 日経平均{' '}
-                        <span
-                          className={`font-mono font-semibold ${
-                            marketDropThresholdPct > 0 &&
-                            state.marketBenchmarks!.nikkei!.changePct * 100 <= -marketDropThresholdPct
-                              ? 'text-[#8F681D] font-bold'
-                              : state.marketBenchmarks!.nikkei!.changePct >= 0
-                                ? 'text-[#185B43]'
-                                : 'text-[#B84432]'
-                          }`}
-                        >
-                          {(state.marketBenchmarks!.nikkei!.changePct * 100).toFixed(2).replace(/^(?!-)/, '+')}%
-                        </span>
+                    </span>
+                  )}
+                  {isFiniteNumber(state.marketBenchmarks?.sp500?.changePct) && (
+                    <span>
+                      · S&amp;P500{' '}
+                      <span
+                        className={`font-mono font-semibold ${
+                          marketDropThresholdPct > 0 &&
+                          state.marketBenchmarks!.sp500!.changePct * 100 <= -marketDropThresholdPct
+                            ? 'text-[#8F681D] font-bold'
+                            : state.marketBenchmarks!.sp500!.changePct >= 0
+                              ? 'text-[#185B43]'
+                              : 'text-[#B84432]'
+                        }`}
+                      >
+                        {(state.marketBenchmarks!.sp500!.changePct * 100).toFixed(2).replace(/^(?!-)/, '+')}%
                       </span>
-                    )}
-                    {isFiniteNumber(state.marketBenchmarks?.sp500?.changePct) && (
-                      <span>
-                        · S&amp;P500{' '}
-                        <span
-                          className={`font-mono font-semibold ${
-                            marketDropThresholdPct > 0 &&
-                            state.marketBenchmarks!.sp500!.changePct * 100 <= -marketDropThresholdPct
-                              ? 'text-[#8F681D] font-bold'
-                              : state.marketBenchmarks!.sp500!.changePct >= 0
-                                ? 'text-[#185B43]'
-                                : 'text-[#B84432]'
-                          }`}
-                        >
-                          {(state.marketBenchmarks!.sp500!.changePct * 100).toFixed(2).replace(/^(?!-)/, '+')}%
-                        </span>
-                      </span>
-                    )}
-                  </div>
-                ) : (
-                  <p className="text-[11px] sm:text-xs font-medium text-[#5A6068]">
-                    擬似相場進行中（1秒＝1秒）
-                  </p>
-                )
-              )}
-            </>
-          );
-
-          const b3Alerts = (
-            <>
-              {isRealtime && livePricesError && (
-                <p role="alert" className="text-xs text-[#B84432] font-medium">
-                  {livePricesError}
+                    </span>
+                  )}
+                </div>
+              ) : (
+                <p className="text-xs font-medium text-[#5A6068]">
+                  擬似相場進行中（1秒＝1秒）
                 </p>
-              )}
+              )
+            )}
 
-              {state.toastMessage && (
-                <div
-                  role="status"
-                  aria-live="polite"
-                  className="animate-settle pt-1.5 border-t border-[#EEEAE0] text-xs font-medium text-[#185B43]"
-                >
-                  {state.toastMessage}
-                </div>
-              )}
-            </>
-          );
+            <MarketSentimentChart
+              benchmarks={state.marketBenchmarks}
+              flaggedStocks={flaggedChartStocks}
+              selectedStock={selectedChartStock}
+              marketDropThresholdPct={marketDropThresholdPct}
+              onChangeMarketDropThresholdPct={onChangeMarketDropThresholdPct}
+              priceFeedMode={state.priceFeedMode}
+            />
 
-          if (isTallDesktop) {
-            return (
-              <section
-                aria-label="価格更新・相場情報・地合いグラフ"
-                className="sticky top-14 z-10 bg-white border border-[#254E70]/30 rounded-xl p-3.5 sm:p-4 space-y-2.5 shadow-sm"
-              >
-                <div className="space-y-2">
-                  {b3HeaderAndStatus}
-                  <MarketSentimentChart
-                    benchmarks={state.marketBenchmarks}
-                    flaggedStocks={flaggedChartStocks}
-                    selectedStock={selectedChartStock}
-                    marketDropThresholdPct={marketDropThresholdPct}
-                    onChangeMarketDropThresholdPct={onChangeMarketDropThresholdPct}
-                    priceFeedMode={state.priceFeedMode}
-                  />
-                  {b3Alerts}
-                </div>
-              </section>
-            );
-          }
+            {isRealtime && livePricesError && (
+              <p role="alert" className="text-xs text-[#B84432] font-medium">
+                {livePricesError}
+              </p>
+            )}
 
-          return (
-            <>
-              <section
-                aria-label="価格更新・相場情報"
-                className="sticky top-14 z-10 bg-white border border-[#254E70]/30 rounded-xl px-3 py-2 sm:px-3.5 sm:py-2.5 space-y-1.5 shadow-sm"
+            {state.toastMessage && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="animate-settle pt-2 border-t border-[#EEEAE0] text-xs font-medium text-[#185B43]"
               >
-                {b3HeaderAndStatus}
-                {b3Alerts}
-              </section>
-              <section
-                aria-label="地合いグラフ"
-                className="bg-white border border-[#254E70]/30 rounded-xl px-3 py-2.5 sm:px-4 sm:py-3"
-              >
-                <MarketSentimentChart
-                  benchmarks={state.marketBenchmarks}
-                  flaggedStocks={flaggedChartStocks}
-                  selectedStock={selectedChartStock}
-                  marketDropThresholdPct={marketDropThresholdPct}
-                  onChangeMarketDropThresholdPct={onChangeMarketDropThresholdPct}
-                  priceFeedMode={state.priceFeedMode}
-                  compact
-                  standalone
-                />
-              </section>
-            </>
-          );
-        })()}
+                {state.toastMessage}
+              </div>
+            )}
+          </div>
+        </section>
 
         {/* Main Workspace Split */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
