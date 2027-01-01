@@ -654,13 +654,15 @@ export async function handleMarketApiRequest(
         benchmarkCache.set(sym, { timestamp: Date.now(), data: quote });
         return quote;
       };
-      const [nikkei, sp500] = await Promise.all([
+      const [nikkei, sp500, sox] = await Promise.all([
         fetchOne('^N225', '日経平均'),
         fetchOne('^GSPC', 'S&P500'),
+        fetchOne('^SOX', 'SOX指数'),
       ]);
       return {
         nikkei: nikkei ?? undefined,
         sp500: sp500 ?? undefined,
+        sox: sox ?? undefined,
       };
     };
 

@@ -107,7 +107,7 @@ function normalizeMarketBenchmarks(raw: unknown): MarketBenchmarks | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const rec = raw as Record<string, unknown>;
   const out: MarketBenchmarks = {};
-  for (const key of ['nikkei', 'sp500'] as const) {
+  for (const key of ['nikkei', 'sp500', 'sox'] as const) {
     const item = rec[key];
     if (!item || typeof item !== 'object') continue;
     const q = item as Record<string, unknown>;
@@ -130,7 +130,7 @@ function normalizeMarketBenchmarks(raw: unknown): MarketBenchmarks | undefined {
       };
     }
   }
-  return out.nikkei || out.sp500 ? out : undefined;
+  return out.nikkei || out.sp500 || out.sox ? out : undefined;
 }
 
 function mergeBenchmarkQuote(
@@ -1258,6 +1258,11 @@ export function applyLivePrices(
         sp500: mergeBenchmarkQuote(
           state.marketBenchmarks?.sp500,
           options.benchmarks.sp500,
+          fetchedAt
+        ),
+        sox: mergeBenchmarkQuote(
+          state.marketBenchmarks?.sox,
+          options.benchmarks.sox,
           fetchedAt
         ),
       }

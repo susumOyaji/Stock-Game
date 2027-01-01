@@ -101,6 +101,7 @@ export interface MarketBenchmarkQuote {
 export interface MarketBenchmarks {
   nikkei?: MarketBenchmarkQuote;
   sp500?: MarketBenchmarkQuote;
+  sox?: MarketBenchmarkQuote;
 }
 
 export interface StockState {

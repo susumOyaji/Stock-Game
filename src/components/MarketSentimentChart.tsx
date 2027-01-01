@@ -36,6 +36,16 @@ interface MarketSentimentChartProps {
   priceFeedMode: 'yahoo' | 'sim';
 }
 
+type BenchmarkKey = 'nikkei' | 'sp500' | 'sox';
+
+const BENCHMARK_META: Record<BenchmarkKey, { label: string; unit: string }> = {
+  nikkei: { label: '日経平均', unit: '円' },
+  sp500: { label: 'S&P500', unit: 'pt' },
+  sox: { label: 'SOX指数', unit: 'pt' },
+};
+
+const BENCHMARK_KEYS: BenchmarkKey[] = ['nikkei', 'sp500', 'sox'];
+
 const LINE_PALETTE = ['#254E70', '#7A3B5C', '#1E5B52', '#8E622B', '#4C4A52', '#5B4B8A'];
 
 function formatPctLabel(pctDecimal: number, digits = 2): string {
@@ -149,6 +159,7 @@ export function MarketSentimentChart({
   onChangeMarketDropThresholdPct,
   priceFeedMode,
 }: MarketSentimentChartProps) {
+  const [activeBenchmark, setActiveBenchmark] = useState<BenchmarkKey>('nikkei');
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [activeAxisStockId, setActiveAxisStockId] = useState<string>('');
   const [stockHistories, setStockHistories] = useState<Record<string, StockDailyHistoryPayload>>({});
@@ -164,8 +175,9 @@ export function MarketSentimentChart({
     };
   }, []);
 
-  const nikkei = benchmarks?.nikkei;
-  const { points, isLegacyIntraday } = useMemo(() => buildDailyHistory(nikkei), [nikkei]);
+  const activeMeta = BENCHMARK_META[activeBenchmark];
+  const activeQuote = benchmarks?.[activeBenchmark];
+  const { points, isLegacyIntraday } = useMemo(() => buildDailyHistory(activeQuote), [activeQuote]);
 
   // Show only the clicked/selected stock (no permanent pinning of other flagged stocks)
   const displayStocks = useMemo<Array<FlaggedChartStock & { isSelectedCard: boolean; isFlaggedStop: boolean }>>(() => {
@@ -312,7 +324,7 @@ export function MarketSentimentChart({
   const pctValues = points.map((p) => p.changePct * 100);
   const thresholdVal = marketDropThresholdPct > 0 ? -marketDropThresholdPct : null;
   const isLatestDrag =
-    nikkei !== undefined && thresholdVal !== null && nikkei.changePct * 100 <= thresholdVal;
+    activeQuote !== undefined && thresholdVal !== null && activeQuote.changePct * 100 <= thresholdVal;
   const dragDayCount =
     thresholdVal !== null ? pctValues.filter((v) => v <= thresholdVal).length : 0;
 
@@ -339,8 +351,8 @@ export function MarketSentimentChart({
 
   const activePoint =
     hoverIdx !== null && hoverIdx >= 0 && hoverIdx < points.length ? points[hoverIdx] : null;
-  const displayNikkeiPct = activePoint ? activePoint.changePct : nikkei?.changePct ?? 0;
-  const displayNikkeiPrice = activePoint ? activePoint.price : nikkei?.price ?? 0;
+  const displayNikkeiPct = activePoint ? activePoint.changePct : activeQuote?.changePct ?? 0;
+  const displayNikkeiPrice = activePoint ? activePoint.price : activeQuote?.price ?? 0;
   const displayDate = activePoint ? activePoint.timeLabel : points[points.length - 1]?.timeLabel;
   const isDisplayDrag = thresholdVal !== null && displayNikkeiPct * 100 <= thresholdVal;
 
@@ -384,9 +396,36 @@ export function MarketSentimentChart({
           </span>
           <span className="font-bold text-[#1C1F22]">
             {axisOverlay
-              ? `地合いグラフ（日経平均・日単位）＋ ${axisOverlay.stock.name} 株価`
-              : '地合いグラフ（日経平均・日単位）＋ 株価推移'}
+              ? `地合いグラフ（${activeMeta.label}・日単位）＋ ${axisOverlay.stock.name} 株価`
+              : `地合いグラフ（${activeMeta.label}・日単位）＋ 株価推移`}
           </span>
+          <div
+            role="group"
+            aria-label="表示する指数を切り替え"
+            className="inline-flex items-center rounded-md border border-[#D4CEC0] bg-[#FAF8F4] p-0.5"
+          >
+            {BENCHMARK_KEYS.map((key) => {
+              const selected = activeBenchmark === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => {
+                    setActiveBenchmark(key);
+                    setHoverIdx(null);
+                  }}
+                  aria-pressed={selected}
+                  className={`px-2 py-0.5 text-[10px] font-bold rounded transition-colors whitespace-nowrap ${
+                    selected
+                      ? 'bg-[#254E70] text-white'
+                      : 'text-[#5A6068] hover:text-[#1C1F22]'
+                  }`}
+                >
+                  {BENCHMARK_META[key].label}
+                </button>
+              );
+            })}
+          </div>
           <span className="inline-flex items-center gap-2 text-[10px] text-[#5A6068]">
             <span className="inline-flex items-center gap-1">
               <span className="inline-block w-2 h-2 rounded-xs bg-[#185B43]" aria-hidden="true" />
@@ -427,11 +466,11 @@ export function MarketSentimentChart({
         )}
       </div>
 
-      {!nikkei ? (
+      {!activeQuote ? (
         <div className="rounded-lg border border-[#E7E2D7] bg-[#FAF8F4] p-4 text-xs text-[#6B717A]">
           {priceFeedMode === 'sim'
-            ? '擬似相場モード中は外部指数を取得しません。実勢モードに切り替えると日経平均の日足推移と選択銘柄の折れ線を表示します。'
-            : '日経平均データをまだ取得していません。「今すぐ更新」で直近30営業日の日足推移を読み込みます。'}
+            ? `擬似相場モード中は外部指数を取得しません。実勢モードに切り替えると${activeMeta.label}の日足推移と選択銘柄の折れ線を表示します。`
+            : `${activeMeta.label}データをまだ取得していません。「今すぐ更新」で直近30営業日の日足推移を読み込みます。`}
         </div>
       ) : (
         <div
@@ -444,7 +483,9 @@ export function MarketSentimentChart({
           {/* Live/hover summary row */}
           <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <span className="text-xs font-bold text-[#1C1F22] whitespace-nowrap">日経平均</span>
+              <span className="text-xs font-bold text-[#1C1F22] whitespace-nowrap">
+                {activeMeta.label}
+              </span>
               <span
                 className={`px-1.5 py-0.5 rounded text-[10px] font-bold whitespace-nowrap ${
                   isLatestDrag
@@ -466,7 +507,8 @@ export function MarketSentimentChart({
                 {formatPctLabel(displayNikkeiPct)}
               </span>
               <span className="text-[11px] font-mono text-[#5A6068] tabular-nums">
-                {displayNikkeiPrice.toLocaleString('ja-JP', { maximumFractionDigits: 2 })}円
+                {displayNikkeiPrice.toLocaleString('ja-JP', { maximumFractionDigits: 2 })}
+                {activeMeta.unit}
               </span>
               {displayDate && (
                 <span className="text-[11px] font-mono text-[#8B9097] tabular-nums">
@@ -523,7 +565,7 @@ export function MarketSentimentChart({
             viewBox={`0 0 ${width} ${height}`}
             className="w-full h-auto block cursor-crosshair select-none"
             role="img"
-            aria-label="日経平均の日単位騰落率と選択中の銘柄の株価折れ線グラフ"
+            aria-label={`${activeMeta.label}の日単位騰落率と選択中の銘柄の株価折れ線グラフ`}
             onMouseMove={handlePointerMove}
             onMouseLeave={() => setHoverIdx(null)}
           >
@@ -800,7 +842,7 @@ export function MarketSentimentChart({
 
             {/* Axis corner labels */}
             <text x={padLeft} y={padTop - 6} className="fill-[#6B717A] text-[9.5px]">
-              左軸: 日経平均 前日比(%)
+              左軸: {activeMeta.label} 前日比(%)
             </text>
             {axisOverlay && (
               <text
@@ -835,8 +877,8 @@ export function MarketSentimentChart({
                 : points.length <= 1
                   ? '※ 「今すぐ更新」で直近30営業日の日足データを取得します。'
                   : overlaySeries.length === 0
-                    ? `直近 ${points.length} 営業日（日経平均の前日比騰落率）`
-                    : `直近 ${points.length} 営業日 · 日経平均（棒）と ${overlaySeries[0].stock.name} の株価（折れ線）`}
+                    ? `直近 ${points.length} 営業日（${activeMeta.label}の前日比騰落率）`
+                    : `直近 ${points.length} 営業日 · ${activeMeta.label}（棒）と ${overlaySeries[0].stock.name} の株価（折れ線）`}
             </span>
             {thresholdVal !== null && !isLegacyIntraday && points.length > 1 && (
               <span className="font-mono">

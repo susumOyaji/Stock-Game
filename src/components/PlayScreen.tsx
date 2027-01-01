@@ -917,6 +917,23 @@ export function PlayScreen({
                       </span>
                     </span>
                   )}
+                  {isFiniteNumber(state.marketBenchmarks?.sox?.changePct) && (
+                    <span>
+                      · SOX指数{' '}
+                      <span
+                        className={`font-mono font-semibold ${
+                          marketDropThresholdPct > 0 &&
+                          state.marketBenchmarks!.sox!.changePct * 100 <= -marketDropThresholdPct
+                            ? 'text-[#8F681D] font-bold'
+                            : state.marketBenchmarks!.sox!.changePct >= 0
+                              ? 'text-[#185B43]'
+                              : 'text-[#B84432]'
+                        }`}
+                      >
+                        {(state.marketBenchmarks!.sox!.changePct * 100).toFixed(2).replace(/^(?!-)/, '+')}%
+                      </span>
+                    </span>
+                  )}
                 </div>
               ) : (
                 <p className="text-xs font-medium text-[#5A6068]">
